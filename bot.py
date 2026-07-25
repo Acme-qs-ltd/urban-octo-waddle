@@ -1,0 +1,719 @@
+import logging
+import uuid
+from datetime import datetime, timezone
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+
+import bitcoin_payment
+import config
+import crypto_utils
+import sheets
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# In-memory cart storage: {telegram_user_id: [{"id", "name", "price_gbp", "qty"}]}
+# NOTE: this resets on restart. Swap for a database if you need durability.
+CARTS: dict[int, list[dict]] = {}
+
+# Conversation states for checkout
+SHIPPING_NAME, SHIPPING_ADDRESS = range(2)
+
+# Conversation state for manual weight entry
+WEIGHT_ENTRY = 100
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def _cart(user_id: int) -> list[dict]:
+    return CARTS.setdefault(user_id, [])
+
+
+def _cart_total(cart: list[dict]) -> float:
+    return sum(float(item["price_gbp"]) * item["qty"] for item in cart)
+
+
+def _cart_text(cart: list[dict]) -> str:
+    if not cart:
+        return "Your cart is empty."
+    lines = [f"• {i['name']} x{i['qty']} — £{float(i['price_gbp']) * i['qty']:.2f}" for i in cart]
+    lines.append(f"\nTotal: £{_cart_total(cart):.2f}")
+    return "\n".join(lines)
+
+
+def _main_menu_keyboard():
+    categories = sheets.get_categories()
+    keyboard = [[InlineKeyboardButton(c, callback_data=f"cat:{c}")] for c in categories]
+    keyboard.append([InlineKeyboardButton("🛒 View Cart", callback_data="cart:view")])
+    return InlineKeyboardMarkup(keyboard), categories
+
+
+# ---------------------------------------------------------------------------
+# welcome hub and /start
+# ---------------------------------------------------------------------------
+
+def _welcome_keyboard():
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🛍 Browse Shop", callback_data="menu:back")],
+            [InlineKeyboardButton("🛒 My Cart", callback_data="cart:view")],
+            [InlineKeyboardButton("📦 My Orders", callback_data="hub:orders")],
+            [InlineKeyboardButton("❓ Help", callback_data="hub:help")],
+            [InlineKeyboardButton("✉️ Contact", callback_data="hub:contact")],
+        ]
+    )
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Welcome! What would you like to do?", reply_markup=_welcome_keyboard())
+
+
+async def welcome_hub(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("Welcome! What would you like to do?", reply_markup=_welcome_keyboard())
+
+
+async def hub_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    orders = sheets.get_orders_by_user(update.effective_user.id)
+    if not orders:
+        text = "You don't have any orders yet."
+    else:
+        lines = [
+            f"{o['order_id']} — {o.get('status', '?')} — £{o.get('total_gbp', '?')}"
+            for o in orders[-10:]
+        ]
+        text = "Your orders (most recent 10):\n\n" + "\n".join(lines)
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
+    await query.edit_message_text(text, reply_markup=keyboard)
+
+
+async def hub_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    text = (
+        "Here's what I can do:\n\n"
+        "/start — open this menu\n"
+        "/cart — view your cart\n"
+        "/orders — see your past orders\n"
+        "/cancel <order_id> — cancel one of your pending orders\n"
+        "/help — show this message"
+    )
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
+    await query.edit_message_text(text, reply_markup=keyboard)
+
+
+async def hub_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    text = "Questions about an order or a product? Just type your message here and we'll get back to you."
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
+    await query.edit_message_text(text, reply_markup=keyboard)
+
+
+async def hub_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("Welcome! What would you like to do?", reply_markup=_welcome_keyboard())
+
+
+async def show_categories(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    keyboard, categories = _main_menu_keyboard()
+    if not categories:
+        await query.edit_message_text("No products are listed yet. Check back soon.")
+        return
+    await query.edit_message_text("Pick a category:", reply_markup=keyboard)
+
+
+async def show_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    category = query.data.split(":", 1)[1]
+    products = sheets.get_products(category=category)
+    if not products:
+        await query.edit_message_text(
+            f"No items in {category} yet.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅ Back", callback_data="menu:back")]]
+            ),
+        )
+        return
+    keyboard = []
+    for p in products:
+        if sheets.is_weighted_product(p):
+            tiers = sheets.parse_weight_tiers(p.get("weight_tiers"))
+            label = f"{p['name']} — from £{tiers[0][1]:.2f}/g"
+        else:
+            label = f"{p['name']} — £{float(p['price_gbp']):.2f}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"prod:{p['id']}")])
+    keyboard.append([InlineKeyboardButton("⬅ Back", callback_data="menu:back")])
+    await query.edit_message_text(f"{category}:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def _send_product_view(query, text: str, keyboard: InlineKeyboardMarkup, image_url: str = None):
+    """
+    Show a product's text+keyboard. If image_url is set, send it as a photo
+    with the text as the caption (captions cap at 1024 chars, so trim if
+    needed) and remove the old message. Falls back to plain text if the
+    image fails to load (bad URL, unreachable host, etc.).
+    """
+    if image_url:
+        caption = text if len(text) <= 1024 else text[:1021] + "..."
+        try:
+            await query.message.reply_photo(
+                photo=image_url, caption=caption, reply_markup=keyboard, parse_mode="Markdown"
+            )
+            await query.message.delete()
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not send product image (%s): %s", image_url, exc)
+            # fall through to text-only below
+
+    await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
+
+
+async def show_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    product_id = query.data.split(":", 1)[1]
+    product = sheets.get_product(product_id)
+    if not product:
+        await query.edit_message_text("That item is no longer available.")
+        return
+
+    if sheets.is_weighted_product(product):
+        tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
+        grams = _pending_weight(context, product_id, default=tiers[0][0])
+        text, keyboard = _render_weighted_product(product, tiers, grams)
+        await _send_product_view(query, text, keyboard, product.get("image_url"))
+        return
+
+    text = (
+        f"*{product['name']}*\n"
+        f"{product.get('description', '')}\n\n"
+        f"Price: £{float(product['price_gbp']):.2f}\n"
+        f"In stock: {product.get('stock', 0)}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("➕ Add to cart", callback_data=f"add:{product_id}")],
+            [InlineKeyboardButton("⬅ Back", callback_data=f"cat:{product.get('category', '')}")],
+        ]
+    )
+    await _send_product_view(query, text, keyboard, product.get("image_url"))
+
+
+async def add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    product_id = query.data.split(":", 1)[1]
+    product = sheets.get_product(product_id)
+    if not product:
+        await query.answer("That item is no longer available.", show_alert=True)
+        return
+
+    cart = _cart(update.effective_user.id)
+    for item in cart:
+        if item["id"] == product_id:
+            item["qty"] += 1
+            break
+    else:
+        cart.append(
+            {
+                "id": product_id,
+                "name": product["name"],
+                "price_gbp": float(product["price_gbp"]),
+                "qty": 1,
+            }
+        )
+    await query.answer(f"Added {product['name']} to cart ✅")
+
+
+# ---------------------------------------------------------------------------
+# weighted (bulk / per-gram) products — e.g. loose-leaf tea
+# ---------------------------------------------------------------------------
+
+def _pending_weight(context: ContextTypes.DEFAULT_TYPE, product_id: str, default: float) -> float:
+    store = context.user_data.setdefault("pending_weight", {})
+    return store.setdefault(product_id, default)
+
+
+def _set_pending_weight(context: ContextTypes.DEFAULT_TYPE, product_id: str, grams: float):
+    store = context.user_data.setdefault("pending_weight", {})
+    store[product_id] = grams
+
+
+def _render_weighted_product(product: dict, tiers: list, grams: float):
+    total = sheets.price_for_weight(tiers, grams)
+    product_id = product["id"]
+
+    tier_lines = "\n".join(f"from {g:.2f}g @ £{p:.2f}/g" for g, p in tiers)
+    text = (
+        f"*{product['name']}*\n"
+        f"{product.get('description', '')}\n\n"
+        f"{tier_lines}"
+    )
+
+    step = tiers[0][0]
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Enter Quantity Manually", callback_data=f"wmanual:{product_id}")],
+            [
+                InlineKeyboardButton(f"▲ +{step:g}", callback_data=f"wadj:{product_id}:{step}"),
+                InlineKeyboardButton(f"🛒 £{total:.2f}", callback_data="noop"),
+                InlineKeyboardButton(f"▼ -{step:g}", callback_data=f"wadj:{product_id}:-{step}"),
+            ],
+            [InlineKeyboardButton(f"Add to Cart: {grams:g}g [£{total:.2f}]", callback_data=f"wadd:{product_id}")],
+            [InlineKeyboardButton("⬅ Back", callback_data=f"cat:{product.get('category', '')}")],
+        ]
+    )
+    return text, keyboard
+
+
+async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, product_id, delta_str = query.data.split(":")
+    product = sheets.get_product(product_id)
+    if not product:
+        await query.answer("That item is no longer available.", show_alert=True)
+        return
+
+    tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
+    min_grams = tiers[0][0]
+    current = _pending_weight(context, product_id, default=min_grams)
+    new_grams = max(min_grams, current + float(delta_str))
+    _set_pending_weight(context, product_id, new_grams)
+
+    await query.answer()
+    text, keyboard = _render_weighted_product(product, tiers, new_grams)
+    if query.message.photo:
+        caption = text if len(text) <= 1024 else text[:1021] + "..."
+        await query.edit_message_caption(caption=caption, reply_markup=keyboard, parse_mode="Markdown")
+    else:
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
+
+
+async def weight_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    product_id = query.data.split(":", 1)[1]
+    context.user_data["weight_product_id"] = product_id
+    prompt = "How many grams would you like? Reply with a number, e.g. 150"
+    if query.message.photo:
+        await query.edit_message_caption(caption=prompt)
+    else:
+        await query.edit_message_text(prompt)
+    return WEIGHT_ENTRY
+
+
+async def weight_manual_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    product_id = context.user_data.get("weight_product_id")
+    product = sheets.get_product(product_id) if product_id else None
+    if not product:
+        await update.message.reply_text("That item is no longer available.")
+        return ConversationHandler.END
+
+    tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
+    min_grams = tiers[0][0]
+    try:
+        grams = float(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text("Please reply with a number, e.g. 150")
+        return WEIGHT_ENTRY
+
+    if grams < min_grams:
+        await update.message.reply_text(f"Minimum quantity is {min_grams:g}g. Try again.")
+        return WEIGHT_ENTRY
+
+    _set_pending_weight(context, product_id, grams)
+    text, keyboard = _render_weighted_product(product, tiers, grams)
+    image_url = product.get("image_url")
+    if image_url:
+        caption = text if len(text) <= 1024 else text[:1021] + "..."
+        try:
+            await update.message.reply_photo(
+                photo=image_url, caption=caption, reply_markup=keyboard, parse_mode="Markdown"
+            )
+            return ConversationHandler.END
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not send product image (%s): %s", image_url, exc)
+    await update.message.reply_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    return ConversationHandler.END
+
+
+async def weight_manual_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Cancelled.")
+    return ConversationHandler.END
+
+
+async def weight_add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    product_id = query.data.split(":", 1)[1]
+    product = sheets.get_product(product_id)
+    if not product:
+        await query.answer("That item is no longer available.", show_alert=True)
+        return
+
+    tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
+    min_grams = tiers[0][0]
+    grams = _pending_weight(context, product_id, default=min_grams)
+    total = sheets.price_for_weight(tiers, grams)
+
+    cart = _cart(update.effective_user.id)
+    cart.append(
+        {
+            "id": product_id,
+            "name": f"{product['name']} ({grams:g}g)",
+            "price_gbp": total,
+            "qty": 1,
+        }
+    )
+    await query.answer(f"Added {grams:g}g of {product['name']} to cart ✅")
+
+
+async def noop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+
+
+
+
+async def view_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    cart = _cart(update.effective_user.id)
+    keyboard_rows = []
+    if cart:
+        keyboard_rows.append([InlineKeyboardButton("✅ Checkout", callback_data="checkout:start")])
+        keyboard_rows.append([InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")])
+    keyboard_rows.append([InlineKeyboardButton("⬅ Back to menu", callback_data="menu:back")])
+    await query.edit_message_text(_cart_text(cart), reply_markup=InlineKeyboardMarkup(keyboard_rows))
+
+
+async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    CARTS[update.effective_user.id] = []
+    await query.answer("Cart cleared.")
+    await view_cart(update, context)
+
+
+async def checkout_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    cart = _cart(update.effective_user.id)
+    if not cart:
+        await query.edit_message_text("Your cart is empty.")
+        return ConversationHandler.END
+    await query.edit_message_text("What name should we ship to?")
+    return SHIPPING_NAME
+
+
+async def checkout_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["shipping_name"] = update.message.text.strip()
+    await update.message.reply_text("And what's the full shipping address?")
+    return SHIPPING_ADDRESS
+
+
+async def checkout_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["shipping_address"] = update.message.text.strip()
+    await finalize_order(update, context)
+    return ConversationHandler.END
+
+
+async def checkout_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Checkout cancelled. Your cart is still saved.")
+    return ConversationHandler.END
+
+
+async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    cart = _cart(user.id)
+    total_gbp = round(_cart_total(cart), 2)
+    order_id = uuid.uuid4().hex[:10]
+
+    btc_amount, total_sats, rate = bitcoin_payment.gbp_to_btc_amount(total_gbp, order_id)
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    items_summary = "; ".join(f"{i['name']} x{i['qty']}" for i in cart)
+
+    shipping_name = context.user_data.get("shipping_name", "")
+    shipping_address = context.user_data.get("shipping_address", "")
+
+    order = {
+        "order_id": order_id,
+        "telegram_user_id": user.id,
+        "telegram_username": user.username or "",
+        "items": items_summary,
+        "total_gbp": total_gbp,
+        "btc_amount": f"{btc_amount:.8f}",
+        "btc_address": config.BTC_RECEIVE_ADDRESS,
+        "status": "pending",
+        # Encrypted at rest — the Sheet only ever stores the ciphertext.
+        "shipping_name": crypto_utils.encrypt(shipping_name),
+        "shipping_address": crypto_utils.encrypt(shipping_address),
+        "created_at": created_at,
+        "paid_at": "",
+    }
+    sheets.append_order(order)
+
+    # clear cart now that the order is placed
+    CARTS[user.id] = []
+
+    uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
+    buyer_text = (
+        f"✅ Order *{order_id}* placed — total £{total_gbp:.2f}\n\n"
+        f"Send exactly *{btc_amount:.8f} BTC* to:\n`{config.BTC_RECEIVE_ADDRESS}`\n\n"
+        f"[Tap to open in your wallet]({uri})\n\n"
+        f"We'll confirm and message you here once your payment lands on-chain."
+    )
+    await update.message.reply_text(buyer_text, parse_mode="Markdown")
+
+    explorer_url = bitcoin_payment.explorer_address_url(
+        config.BLOCK_EXPLORER_BASE_URL, config.BTC_RECEIVE_ADDRESS
+    )
+    # Plaintext here is fine — this is the live notification at order time,
+    # not what ends up stored in the Sheet.
+    admin_text = (
+        f"🆕 Order *{order_id}*\n"
+        f"From: @{user.username or user.id}\n"
+        f"Items: {items_summary}\n"
+        f"Total: £{total_gbp:.2f} → *{btc_amount:.8f} BTC* ({total_sats} sats, rate £{rate:,.2f})\n"
+        f"Ship to: {shipping_name}, {shipping_address}\n\n"
+        f"[Check address on explorer]({explorer_url})\n\n"
+        f"Once you see the matching amount confirmed, run:\n`/confirm {order_id}`\n\n"
+        f"(Shipping info is stored encrypted — retrieve it later with `/shipto {order_id}`)"
+    )
+    await context.bot.send_message(chat_id=config.ADMIN_CHAT_ID, text=admin_text, parse_mode="Markdown")
+
+
+# ---------------------------------------------------------------------------
+# buyer self-service commands
+# ---------------------------------------------------------------------------
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "Here's what I can do:\n\n"
+        "/start — browse the shop\n"
+        "/cart — view your cart\n"
+        "/orders — see your past orders\n"
+        "/cancel <order_id> — cancel one of your pending orders\n"
+        "/help — show this message"
+    )
+    if str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID):
+        text += (
+            "\n\nAdmin only:\n"
+            "/confirm <order_id> — mark an order paid and notify the buyer\n"
+            "/pending — list all orders still awaiting payment\n"
+            "/shipto <order_id> — decrypt and show shipping details for an order"
+        )
+    await update.message.reply_text(text)
+
+
+async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cart = _cart(update.effective_user.id)
+    keyboard = None
+    if cart:
+        keyboard = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("✅ Checkout", callback_data="checkout:start")],
+                [InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")],
+            ]
+        )
+    await update.message.reply_text(_cart_text(cart), reply_markup=keyboard)
+
+
+async def orders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    orders = sheets.get_orders_by_user(update.effective_user.id)
+    if not orders:
+        await update.message.reply_text("You don't have any orders yet.")
+        return
+    lines = [
+        f"{o['order_id']} — {o.get('status', '?')} — £{o.get('total_gbp', '?')}"
+        for o in orders[-10:]
+    ]
+    await update.message.reply_text("Your orders (most recent 10):\n\n" + "\n".join(lines))
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /cancel <order_id>")
+        return
+    order_id = context.args[0]
+    ok, reason = sheets.cancel_order(order_id, update.effective_user.id)
+    if ok:
+        await update.message.reply_text(f"Order {order_id} cancelled.")
+        try:
+            await context.bot.send_message(
+                chat_id=config.ADMIN_CHAT_ID,
+                text=f"❌ Order {order_id} was cancelled by the buyer.",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not notify admin of cancellation for %s: %s", order_id, exc)
+        return
+
+    messages = {
+        "not_found": f"No order found with id {order_id}.",
+        "not_owner": "That's not your order.",
+        "not_pending": f"Order {order_id} can't be cancelled — it's already paid or cancelled.",
+    }
+    await update.message.reply_text(messages.get(reason, "Couldn't cancel that order."))
+
+
+# ---------------------------------------------------------------------------
+# admin: /pending
+# ---------------------------------------------------------------------------
+
+async def pending_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(config.ADMIN_CHAT_ID):
+        return
+    orders = sheets.get_pending_orders()
+    if not orders:
+        await update.message.reply_text("No pending orders.")
+        return
+    lines = [
+        f"{o['order_id']} — {o.get('btc_amount', '?')} BTC — "
+        f"@{o.get('telegram_username') or o.get('telegram_user_id', '?')}"
+        for o in orders
+    ]
+    await update.message.reply_text("Pending orders:\n\n" + "\n".join(lines))
+
+
+async def shipto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(config.ADMIN_CHAT_ID):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /shipto <order_id>")
+        return
+
+    order_id = context.args[0]
+    order = sheets.get_order(order_id)
+    if not order:
+        await update.message.reply_text(f"No order found with id {order_id}.")
+        return
+
+    name = crypto_utils.decrypt(order.get("shipping_name", ""))
+    address = crypto_utils.decrypt(order.get("shipping_address", ""))
+    await update.message.reply_text(
+        f"Order {order_id} — shipping details:\n\n{name}\n{address}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# admin: /confirm
+# ---------------------------------------------------------------------------
+
+async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(config.ADMIN_CHAT_ID):
+        return  # silently ignore non-admin callers
+
+    if not context.args:
+        await update.message.reply_text("Usage: /confirm <order_id>")
+        return
+
+    order_id = context.args[0]
+    order = sheets.get_order(order_id)
+    if not order:
+        await update.message.reply_text(f"No order found with id {order_id}.")
+        return
+
+    paid_at = datetime.now(timezone.utc).isoformat()
+    sheets.update_order_status(order_id, "paid", paid_at=paid_at)
+
+    await update.message.reply_text(f"Order {order_id} marked paid ✅")
+
+    try:
+        await context.bot.send_message(
+            chat_id=int(order["telegram_user_id"]),
+            text=(
+                f"🎉 Payment for order *{order_id}* confirmed! "
+                f"We're preparing your shipment."
+            ),
+            parse_mode="Markdown",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not notify buyer for order %s: %s", order_id, exc)
+
+
+# ---------------------------------------------------------------------------
+# menu navigation catch-all
+# ---------------------------------------------------------------------------
+
+async def back_to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_categories(update, context)
+
+
+def main():
+    config.validate()
+
+    try:
+        sheets.check_auth_configured()
+    except sheets.GoogleAuthNotConfigured as exc:
+        logger.error(str(exc))
+        raise SystemExit(1)
+
+    app = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
+
+    checkout_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
+        states={
+            SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
+            SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],
+        },
+        fallbacks=[CommandHandler("cancel", checkout_cancel)],
+    )
+
+    weight_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
+        states={
+            WEIGHT_ENTRY: [MessageHandler(filters.TEXT & ~filters.COMMAND, weight_manual_receive)],
+        },
+        fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("cart", cart_command))
+    app.add_handler(CommandHandler("orders", orders_command))
+    app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("pending", pending_command))
+    app.add_handler(CommandHandler("shipto", shipto_command))
+    app.add_handler(CommandHandler("confirm", confirm))
+    app.add_handler(checkout_conv)
+    app.add_handler(weight_conv)
+    app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
+    app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
+    app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
+    app.add_handler(CallbackQueryHandler(weight_adjust, pattern="^wadj:"))
+    app.add_handler(CallbackQueryHandler(weight_add_to_cart, pattern="^wadd:"))
+    app.add_handler(CallbackQueryHandler(noop_callback, pattern="^noop$"))
+    app.add_handler(CallbackQueryHandler(view_cart, pattern="^cart:view$"))
+    app.add_handler(CallbackQueryHandler(clear_cart, pattern="^cart:clear$"))
+    app.add_handler(CallbackQueryHandler(back_to_menu, pattern="^menu:back$"))
+    app.add_handler(CallbackQueryHandler(hub_orders, pattern="^hub:orders$"))
+    app.add_handler(CallbackQueryHandler(hub_help, pattern="^hub:help$"))
+    app.add_handler(CallbackQueryHandler(hub_contact, pattern="^hub:contact$"))
+    app.add_handler(CallbackQueryHandler(hub_home, pattern="^hub:home$"))
+
+    logger.info("Bot starting (polling)...")
+    # bootstrap_retries=-1 makes the initial connection retry indefinitely
+    # (with backoff) instead of dying on the first network blip at startup.
+    app.run_polling(bootstrap_retries=-1)
+
+
+if __name__ == "__main__":
+    main()
