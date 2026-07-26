@@ -1,4 +1,6 @@
 import logging
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 
@@ -23,6 +25,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+WELCOME_TEXT = (
+    "Welcome to the shop! Browse products, build your cart, and place your order in a few taps."
+)
+ABOUT_TEXT = (
+    "This bot lets you browse our catalog, manage your cart, and place Bitcoin payments securely. "
+    "You can also view your orders and get help whenever you need it."
+)
+
+
 # In-memory cart storage: {telegram_user_id: [{"id", "name", "price_gbp", "qty"}]}
 # NOTE: this resets on restart. Swap for a database if you need durability.
 CARTS: dict[int, list[dict]] = {}
@@ -40,6 +51,14 @@ WEIGHT_ENTRY = 100
 
 def _cart(user_id: int) -> list[dict]:
     return CARTS.setdefault(user_id, [])
+
+
+def _welcome_text() -> str:
+    return WELCOME_TEXT
+
+
+def _about_text() -> str:
+    return ABOUT_TEXT
 
 
 def _cart_total(cart: list[dict]) -> float:
@@ -61,6 +80,57 @@ def _main_menu_keyboard():
     return InlineKeyboardMarkup(keyboard), categories
 
 
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def acquire_single_instance_lock(lock_path: str | None = None):
+    """Prevent a second copy of the bot from starting polling at the same time."""
+    lock_path = lock_path or os.path.join(tempfile.gettempdir(), "urban-octo-waddle-bot.lock")
+
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            try:
+                with open(lock_path, "r", encoding="utf-8") as handle:
+                    pid_text = handle.read().strip()
+                pid = int(pid_text) if pid_text.isdigit() else None
+            except (OSError, ValueError):
+                pid = None
+
+            if pid is not None and _process_exists(pid):
+                raise RuntimeError(f"Another bot instance is already running ({lock_path}).")
+
+            try:
+                os.remove(lock_path)
+            except FileNotFoundError:
+                pass
+            continue
+
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+            handle.flush()
+        return lock_path
+
+
+def release_single_instance_lock(lock_path):
+    if not lock_path:
+        return
+    try:
+        os.remove(lock_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # welcome hub and /start
 # ---------------------------------------------------------------------------
@@ -71,6 +141,7 @@ def _welcome_keyboard():
             [InlineKeyboardButton("🛍 Browse Shop", callback_data="menu:back")],
             [InlineKeyboardButton("🛒 My Cart", callback_data="cart:view")],
             [InlineKeyboardButton("📦 My Orders", callback_data="hub:orders")],
+            [InlineKeyboardButton("ℹ️ About", callback_data="hub:about")],
             [InlineKeyboardButton("❓ Help", callback_data="hub:help")],
             [InlineKeyboardButton("✉️ Contact", callback_data="hub:contact")],
         ]
@@ -78,13 +149,13 @@ def _welcome_keyboard():
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Welcome! What would you like to do?", reply_markup=_welcome_keyboard())
+    await update.message.reply_text(_welcome_text(), reply_markup=_welcome_keyboard())
 
 
 async def welcome_hub(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await query.edit_message_text("Welcome! What would you like to do?", reply_markup=_welcome_keyboard())
+    await query.edit_message_text(_welcome_text(), reply_markup=_welcome_keyboard())
 
 
 async def hub_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -126,10 +197,17 @@ async def hub_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(text, reply_markup=keyboard)
 
 
+async def hub_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
+    await query.edit_message_text(_about_text(), reply_markup=keyboard)
+
+
 async def hub_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await query.edit_message_text("Welcome! What would you like to do?", reply_markup=_welcome_keyboard())
+    await query.edit_message_text(_welcome_text(), reply_markup=_welcome_keyboard())
 
 
 async def show_categories(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -505,10 +583,15 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # buyer self-service commands
 # ---------------------------------------------------------------------------
 
+async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(_about_text())
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "Here's what I can do:\n\n"
         "/start — browse the shop\n"
+        "/about — learn what this bot does\n"
         "/cart — view your cart\n"
         "/orders — see your past orders\n"
         "/cancel <order_id> — cancel one of your pending orders\n"
@@ -666,53 +749,65 @@ def main():
         logger.error(str(exc))
         raise SystemExit(1)
 
-    app = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
+    lock_path = None
+    try:
+        lock_path = acquire_single_instance_lock()
+    except RuntimeError as exc:
+        logger.error(str(exc))
+        raise SystemExit(1)
 
-    checkout_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
-        states={
-            SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
-            SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],
-        },
-        fallbacks=[CommandHandler("cancel", checkout_cancel)],
-    )
+    try:
+        app = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
 
-    weight_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
-        states={
-            WEIGHT_ENTRY: [MessageHandler(filters.TEXT & ~filters.COMMAND, weight_manual_receive)],
-        },
-        fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
-    )
+        checkout_conv = ConversationHandler(
+            entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
+            states={
+                SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
+                SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],
+            },
+            fallbacks=[CommandHandler("cancel", checkout_cancel)],
+        )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("cart", cart_command))
-    app.add_handler(CommandHandler("orders", orders_command))
-    app.add_handler(CommandHandler("cancel", cancel_command))
-    app.add_handler(CommandHandler("pending", pending_command))
-    app.add_handler(CommandHandler("shipto", shipto_command))
-    app.add_handler(CommandHandler("confirm", confirm))
-    app.add_handler(checkout_conv)
-    app.add_handler(weight_conv)
-    app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
-    app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
-    app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
-    app.add_handler(CallbackQueryHandler(weight_adjust, pattern="^wadj:"))
-    app.add_handler(CallbackQueryHandler(weight_add_to_cart, pattern="^wadd:"))
-    app.add_handler(CallbackQueryHandler(noop_callback, pattern="^noop$"))
-    app.add_handler(CallbackQueryHandler(view_cart, pattern="^cart:view$"))
-    app.add_handler(CallbackQueryHandler(clear_cart, pattern="^cart:clear$"))
-    app.add_handler(CallbackQueryHandler(back_to_menu, pattern="^menu:back$"))
-    app.add_handler(CallbackQueryHandler(hub_orders, pattern="^hub:orders$"))
-    app.add_handler(CallbackQueryHandler(hub_help, pattern="^hub:help$"))
-    app.add_handler(CallbackQueryHandler(hub_contact, pattern="^hub:contact$"))
-    app.add_handler(CallbackQueryHandler(hub_home, pattern="^hub:home$"))
+        weight_conv = ConversationHandler(
+            entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
+            states={
+                WEIGHT_ENTRY: [MessageHandler(filters.TEXT & ~filters.COMMAND, weight_manual_receive)],
+            },
+            fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
+        )
 
-    logger.info("Bot starting (polling)...")
-    # bootstrap_retries=-1 makes the initial connection retry indefinitely
-    # (with backoff) instead of dying on the first network blip at startup.
-    app.run_polling(bootstrap_retries=-1)
+        app.add_handler(CommandHandler("start", start))
+        app.add_handler(CommandHandler("about", about_command))
+        app.add_handler(CommandHandler("help", help_command))
+        app.add_handler(CommandHandler("cart", cart_command))
+        app.add_handler(CommandHandler("orders", orders_command))
+        app.add_handler(CommandHandler("cancel", cancel_command))
+        app.add_handler(CommandHandler("pending", pending_command))
+        app.add_handler(CommandHandler("shipto", shipto_command))
+        app.add_handler(CommandHandler("confirm", confirm))
+        app.add_handler(checkout_conv)
+        app.add_handler(weight_conv)
+        app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
+        app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
+        app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
+        app.add_handler(CallbackQueryHandler(weight_adjust, pattern="^wadj:"))
+        app.add_handler(CallbackQueryHandler(weight_add_to_cart, pattern="^wadd:"))
+        app.add_handler(CallbackQueryHandler(noop_callback, pattern="^noop$"))
+        app.add_handler(CallbackQueryHandler(view_cart, pattern="^cart:view$"))
+        app.add_handler(CallbackQueryHandler(clear_cart, pattern="^cart:clear$"))
+        app.add_handler(CallbackQueryHandler(back_to_menu, pattern="^menu:back$"))
+        app.add_handler(CallbackQueryHandler(hub_orders, pattern="^hub:orders$"))
+        app.add_handler(CallbackQueryHandler(hub_help, pattern="^hub:help$"))
+        app.add_handler(CallbackQueryHandler(hub_contact, pattern="^hub:contact$"))
+        app.add_handler(CallbackQueryHandler(hub_about, pattern="^hub:about$"))
+        app.add_handler(CallbackQueryHandler(hub_home, pattern="^hub:home$"))
+
+        logger.info("Bot starting (polling)...")
+        # bootstrap_retries=-1 makes the initial connection retry indefinitely
+        # (with backoff) instead of dying on the first network blip at startup.
+        app.run_polling(bootstrap_retries=-1)
+    finally:
+        release_single_instance_lock(lock_path)
 
 
 if __name__ == "__main__":
