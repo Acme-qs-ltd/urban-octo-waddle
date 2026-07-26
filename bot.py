@@ -89,7 +89,9 @@ def _process_exists(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError as exc:
-        if getattr(exc, "winerror", None) == 11:
+        winerror = getattr(exc, "winerror", None)
+        errno = getattr(exc, "errno", None)
+        if winerror in (11, 193) or errno in (11, 193):
             return False
         raise
     return True
@@ -751,8 +753,7 @@ def main():
     try:
         sheets.check_auth_configured()
     except sheets.GoogleAuthNotConfigured as exc:
-        logger.error(str(exc))
-        raise SystemExit(1)
+        logger.warning("Google Sheets auth not configured; continuing with fallback catalog: %s", exc)
 
     lock_path = None
     try:
