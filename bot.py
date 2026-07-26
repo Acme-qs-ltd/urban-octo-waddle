@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import Conflict
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -805,7 +806,13 @@ def main():
         logger.info("Bot starting (polling)...")
         # bootstrap_retries=-1 makes the initial connection retry indefinitely
         # (with backoff) instead of dying on the first network blip at startup.
-        app.run_polling(bootstrap_retries=-1)
+        try:
+            app.run_polling(bootstrap_retries=-1)
+        except Conflict as exc:
+            logger.error(
+                "Telegram polling conflict detected. Make sure only one bot instance is running."
+            )
+            raise SystemExit(1) from exc
     finally:
         release_single_instance_lock(lock_path)
 
