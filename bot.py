@@ -88,6 +88,10 @@ def _process_exists(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 11:
+            return False
+        raise
     return True
 
 

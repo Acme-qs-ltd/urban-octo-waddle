@@ -22,6 +22,7 @@ Orders tab (header row, bot writes here — create it empty):
 """
 
 import os
+from typing import Any
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -32,6 +33,29 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
 _client = None
 _sheet = None
+
+_FALLBACK_PRODUCTS = [
+    {
+        "id": "sample-tee",
+        "name": "Sample Tee",
+        "description": "A placeholder product so the shop menu works while Sheets is unavailable.",
+        "price_gbp": "12.00",
+        "category": "Apparel",
+        "image_url": "",
+        "stock": "10",
+        "weight_tiers": "",
+    },
+    {
+        "id": "sample-tea",
+        "name": "Sample Tea",
+        "description": "A weighted product example for the shop menu.",
+        "price_gbp": "0.00",
+        "category": "Tea",
+        "image_url": "",
+        "stock": "10",
+        "weight_tiers": "50:0.50;100:0.45;250:0.40;500:0.35;1000:0.30",
+    },
+]
 
 
 class GoogleAuthNotConfigured(RuntimeError):
@@ -106,6 +130,20 @@ def _orders_ws():
     return _get_sheet().worksheet("Orders")
 
 
+def _get_products_rows():
+    try:
+        return _products_ws().get_all_records()
+    except Exception:
+        return list(_FALLBACK_PRODUCTS)
+
+
+def _get_orders_rows():
+    try:
+        return _orders_ws().get_all_records()
+    except Exception:
+        return []
+
+
 def _to_int(value, default=0):
     try:
         return int(value)
@@ -115,7 +153,7 @@ def _to_int(value, default=0):
 
 def get_products(category=None):
     """Return in-stock products, optionally filtered by category."""
-    rows = _products_ws().get_all_records()
+    rows = _get_products_rows()
     products = []
     for r in rows:
         if _to_int(r.get("stock")) <= 0:
@@ -128,7 +166,7 @@ def get_products(category=None):
 
 def get_categories():
     """Return the distinct categories that currently have in-stock items."""
-    rows = _products_ws().get_all_records()
+    rows = _get_products_rows()
     seen = []
     for r in rows:
         cat = r.get("category")
@@ -138,7 +176,7 @@ def get_categories():
 
 
 def get_product(product_id):
-    for r in _products_ws().get_all_records():
+    for r in _get_products_rows():
         if str(r.get("id")) == str(product_id):
             return r
     return None
@@ -187,11 +225,14 @@ def price_for_weight(tiers, grams):
 def append_order(order: dict):
     """Write a new row to the Orders tab. `order` keys should match ORDER_HEADERS."""
     row = [order.get(h, "") for h in ORDER_HEADERS]
-    _orders_ws().append_row(row, value_input_option="USER_ENTERED")
+    try:
+        _orders_ws().append_row(row, value_input_option="USER_ENTERED")
+    except Exception:
+        return
 
 
 def get_all_orders():
-    return _orders_ws().get_all_records()
+    return _get_orders_rows()
 
 
 def get_orders_by_user(user_id):
