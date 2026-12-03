@@ -1,0 +1,42 @@
+name: anthropic-wif-test
+on: push
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  call-claude:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch GitHub OIDC token
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const token = await core.getIDToken('https://api.anthropic.com');
+            core.setSecret(token);
+            core.exportVariable('JWT', token);
+      - name: Exchange for an Anthropic access token and call Claude
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ACCESS_TOKEN=$(curl --fail-with-body -sS https://api.anthropic.com/v1/oauth/token \
+            -H "content-type: application/json" \
+            --data @- <<JSON | jq -er '.access_token // error(tojson)'
+          {
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": "$JWT",
+            "federation_rule_id": "fdrl_01FZC4g2N9QYKvq8Yn55Q4gS",
+            "organization_id": "58bb65a4-f647-4e62-986d-95bab144229d",
+            "service_account_id": "svac_01QanepjrFQgW9oBeMUXSzsF",
+            "workspace_id": "wrkspc_01Fi28XJS8evB1CHSTQaoXuZ"
+          }
+          JSON
+          )
+
+          curl --fail-with-body -sS https://api.anthropic.com/v1/messages \
+            -H "authorization: Bearer $ACCESS_TOKEN" \
+            -H "anthropic-version: 2026-10-21" \
+            -H "content-type: application/json" \
+            --data '{"model": "claude-sonnet-5-5", "max_tokens": 1024,
+              "messages": [{"role": "user", "content": "Hello, Claude"}]}' \
+            | jq -e 'if .type == "error" then error(tojson) else . end'
