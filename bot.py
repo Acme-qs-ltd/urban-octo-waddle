@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import tempfile
 import uuid
@@ -6,6 +7,7 @@ from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict
+from telegram.helpers import escape_markdown
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -54,12 +56,46 @@ def _cart(user_id: int) -> list[dict]:
     return CARTS.setdefault(user_id, [])
 
 
-def _welcome_text() -> str:
-    return WELCOME_TEXT
+def _md(text) -> str:
+    """Escape user-supplied text for parse_mode="Markdown" (e.g. usernames with _)."""
+    return escape_markdown(str(text), version=1)
 
 
-def _about_text() -> str:
-    return ABOUT_TEXT
+def _is_admin(update: Update) -> bool:
+    return str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID)
+
+
+def _help_text(is_admin: bool) -> str:
+    text = (
+        "Here's what I can do:\n\n"
+        "/start — browse the shop\n"
+        "/about — learn what this bot does\n"
+        "/cart — view your cart\n"
+        "/orders — see your past orders\n"
+        "/cancel <order_id> — cancel one of your pending orders\n"
+        "/help — show this message\n\n"
+        "To contact us, just type a message here."
+    )
+    if is_admin:
+        text += (
+            "\n\nAdmin only:\n"
+            "/confirm <order_id> — mark an order paid and notify the buyer\n"
+            "/pending — list all orders still awaiting payment\n"
+            "/shipto <order_id> — decrypt and show shipping details for an order\n"
+            "/reply <user_id> <message> — answer a buyer who messaged the shop"
+        )
+    return text
+
+
+def _orders_text(user_id: int) -> str:
+    orders = sheets.get_orders_by_user(user_id)
+    if not orders:
+        return "You don't have any orders yet."
+    lines = [
+        f"{o['order_id']} — {o.get('status', '?')} — £{o.get('total_gbp', '?')}"
+        for o in orders[-10:]
+    ]
+    return "Your orders (most recent 10):\n\n" + "\n".join(lines)
 
 
 def _cart_total(cart: list[dict]) -> float:
@@ -156,27 +192,13 @@ def _welcome_keyboard():
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(_welcome_text(), reply_markup=_welcome_keyboard())
-
-
-async def welcome_hub(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    await query.edit_message_text(_welcome_text(), reply_markup=_welcome_keyboard())
+    await update.message.reply_text(WELCOME_TEXT, reply_markup=_welcome_keyboard())
 
 
 async def hub_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    orders = sheets.get_orders_by_user(update.effective_user.id)
-    if not orders:
-        text = "You don't have any orders yet."
-    else:
-        lines = [
-            f"{o['order_id']} — {o.get('status', '?')} — £{o.get('total_gbp', '?')}"
-            for o in orders[-10:]
-        ]
-        text = "Your orders (most recent 10):\n\n" + "\n".join(lines)
+    text = _orders_text(update.effective_user.id)
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
     await query.edit_message_text(text, reply_markup=keyboard)
 
@@ -184,14 +206,7 @@ async def hub_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def hub_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    text = (
-        "Here's what I can do:\n\n"
-        "/start — open this menu\n"
-        "/cart — view your cart\n"
-        "/orders — see your past orders\n"
-        "/cancel <order_id> — cancel one of your pending orders\n"
-        "/help — show this message"
-    )
+    text = _help_text(_is_admin(update))
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
     await query.edit_message_text(text, reply_markup=keyboard)
 
@@ -199,7 +214,7 @@ async def hub_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def hub_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    text = "Questions about an order or a product? Just type your message here and we'll get back to you."
+    text = "Questions about an order or a product? Just type your message here and we'll reply in this chat."
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
     await query.edit_message_text(text, reply_markup=keyboard)
 
@@ -208,13 +223,13 @@ async def hub_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="hub:home")]])
-    await query.edit_message_text(_about_text(), reply_markup=keyboard)
+    await query.edit_message_text(ABOUT_TEXT, reply_markup=keyboard)
 
 
 async def hub_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await query.edit_message_text(_welcome_text(), reply_markup=_welcome_keyboard())
+    await query.edit_message_text(WELCOME_TEXT, reply_markup=_welcome_keyboard())
 
 
 async def show_categories(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -419,6 +434,8 @@ async def weight_manual_receive(update: Update, context: ContextTypes.DEFAULT_TY
     try:
         grams = float(update.message.text.strip())
     except ValueError:
+        grams = math.nan
+    if not math.isfinite(grams):
         await update.message.reply_text("Please reply with a number, e.g. 150")
         return WEIGHT_ENTRY
 
@@ -531,7 +548,15 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total_gbp = round(_cart_total(cart), 2)
     order_id = uuid.uuid4().hex[:10]
 
-    btc_amount, total_sats, rate = bitcoin_payment.gbp_to_btc_amount(total_gbp, order_id)
+    try:
+        btc_amount, total_sats, rate = bitcoin_payment.gbp_to_btc_amount(total_gbp, order_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not fetch BTC/GBP rate for order %s", order_id)
+        await update.message.reply_text(
+            "Sorry, we couldn't get a live Bitcoin price just now. Your cart is saved; "
+            "please try checkout again in a minute."
+        )
+        return
     created_at = datetime.now(timezone.utc).isoformat()
 
     items_summary = "; ".join(f"{i['name']} x{i['qty']}" for i in cart)
@@ -554,10 +579,21 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "created_at": created_at,
         "paid_at": "",
     }
-    sheets.append_order(order)
+    try:
+        sheets.append_order(order)
+    except Exception:  # noqa: BLE001
+        # Never show payment details for an order we failed to record.
+        logger.exception("Could not record order %s", order_id)
+        await update.message.reply_text(
+            "Sorry, we couldn't place your order just now. Nothing has been charged and "
+            "your cart is saved; please try checkout again in a minute."
+        )
+        return
 
-    # clear cart now that the order is placed
+    # clear cart and shipping details now that the order is placed
     CARTS[user.id] = []
+    context.user_data.pop("shipping_name", None)
+    context.user_data.pop("shipping_address", None)
 
     uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
     buyer_text = (
@@ -571,19 +607,26 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     explorer_url = bitcoin_payment.explorer_address_url(
         config.BLOCK_EXPLORER_BASE_URL, config.BTC_RECEIVE_ADDRESS
     )
-    # Plaintext here is fine — this is the live notification at order time,
-    # not what ends up stored in the Sheet.
+    # Plaintext here is fine: this is the live notification at order time,
+    # not what ends up stored in the Sheet. Buyer-typed fields are escaped,
+    # otherwise a username like john_doe breaks Markdown and the alert is lost.
     admin_text = (
         f"🆕 Order *{order_id}*\n"
-        f"From: @{user.username or user.id}\n"
-        f"Items: {items_summary}\n"
+        f"From: @{_md(user.username or user.id)}\n"
+        f"Items: {_md(items_summary)}\n"
         f"Total: £{total_gbp:.2f} → *{btc_amount:.8f} BTC* ({total_sats} sats, rate £{rate:,.2f})\n"
-        f"Ship to: {shipping_name}, {shipping_address}\n\n"
+        f"Ship to: {_md(shipping_name)}, {_md(shipping_address)}\n\n"
         f"[Check address on explorer]({explorer_url})\n\n"
         f"Once you see the matching amount confirmed, run:\n`/confirm {order_id}`\n\n"
         f"(Shipping info is stored encrypted — retrieve it later with `/shipto {order_id}`)"
     )
-    await context.bot.send_message(chat_id=config.ADMIN_CHAT_ID, text=admin_text, parse_mode="Markdown")
+    try:
+        await context.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID, text=admin_text, parse_mode="Markdown"
+        )
+    except Exception:  # noqa: BLE001
+        # The order is already recorded; /pending will still show it.
+        logger.exception("Could not notify admin of order %s", order_id)
 
 
 # ---------------------------------------------------------------------------
@@ -591,27 +634,11 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(_about_text())
+    await update.message.reply_text(ABOUT_TEXT)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
-        "Here's what I can do:\n\n"
-        "/start — browse the shop\n"
-        "/about — learn what this bot does\n"
-        "/cart — view your cart\n"
-        "/orders — see your past orders\n"
-        "/cancel <order_id> — cancel one of your pending orders\n"
-        "/help — show this message"
-    )
-    if str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID):
-        text += (
-            "\n\nAdmin only:\n"
-            "/confirm <order_id> — mark an order paid and notify the buyer\n"
-            "/pending — list all orders still awaiting payment\n"
-            "/shipto <order_id> — decrypt and show shipping details for an order"
-        )
-    await update.message.reply_text(text)
+    await update.message.reply_text(_help_text(_is_admin(update)))
 
 
 async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -628,15 +655,7 @@ async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def orders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    orders = sheets.get_orders_by_user(update.effective_user.id)
-    if not orders:
-        await update.message.reply_text("You don't have any orders yet.")
-        return
-    lines = [
-        f"{o['order_id']} — {o.get('status', '?')} — £{o.get('total_gbp', '?')}"
-        for o in orders[-10:]
-    ]
-    await update.message.reply_text("Your orders (most recent 10):\n\n" + "\n".join(lines))
+    await update.message.reply_text(_orders_text(update.effective_user.id))
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -669,7 +688,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def pending_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_chat.id) != str(config.ADMIN_CHAT_ID):
+    if not _is_admin(update):
         return
     orders = sheets.get_pending_orders()
     if not orders:
@@ -684,7 +703,7 @@ async def pending_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def shipto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_chat.id) != str(config.ADMIN_CHAT_ID):
+    if not _is_admin(update):
         return
     if not context.args:
         await update.message.reply_text("Usage: /shipto <order_id>")
@@ -708,7 +727,7 @@ async def shipto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_chat.id) != str(config.ADMIN_CHAT_ID):
+    if not _is_admin(update):
         return  # silently ignore non-admin callers
 
     if not context.args:
@@ -719,6 +738,12 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     order = sheets.get_order(order_id)
     if not order:
         await update.message.reply_text(f"No order found with id {order_id}.")
+        return
+
+    if order.get("status") != "pending":
+        await update.message.reply_text(
+            f"Order {order_id} is '{order.get('status')}', not pending. Nothing changed."
+        )
         return
 
     paid_at = datetime.now(timezone.utc).isoformat()
@@ -740,11 +765,108 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------------------
+# contact: buyer messages go to the admin, admin answers with /reply
+# ---------------------------------------------------------------------------
+
+async def contact_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Any plain text a buyer sends outside checkout is forwarded to the admin."""
+    if _is_admin(update):
+        return
+    user = update.effective_user
+    try:
+        await context.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID,
+            text=(
+                f"✉️ Message from @{user.username or '(no username)'} (id {user.id}):\n\n"
+                f"{update.message.text}\n\n"
+                f"Answer with: /reply {user.id} <your message>"
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not forward contact message from %s", user.id)
+        await update.message.reply_text("Sorry, your message couldn't be sent. Please try again later.")
+        return
+    await update.message.reply_text("Thanks, your message has been sent. We'll reply here.")
+
+
+async def reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    if len(context.args) < 2 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /reply <user_id> <message>")
+        return
+    user_id = int(context.args[0])
+    text = " ".join(context.args[1:])
+    try:
+        await context.bot.send_message(chat_id=user_id, text=f"💬 From the shop:\n\n{text}")
+    except Exception as exc:  # noqa: BLE001
+        await update.message.reply_text(f"Couldn't deliver to {user_id}: {exc}")
+        return
+    await update.message.reply_text(f"Sent to {user_id} ✅")
+
+
+# ---------------------------------------------------------------------------
 # menu navigation catch-all
 # ---------------------------------------------------------------------------
 
 async def back_to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_categories(update, context)
+
+
+def build_application(token: str) -> Application:
+    app = Application.builder().token(token).build()
+
+    checkout_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
+        states={
+            SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
+            SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],
+        },
+        fallbacks=[CommandHandler("cancel", checkout_cancel)],
+    )
+
+    weight_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
+        states={
+            WEIGHT_ENTRY: [MessageHandler(filters.TEXT & ~filters.COMMAND, weight_manual_receive)],
+        },
+        fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
+    )
+
+    # Conversations go first: within a handler group the first match wins,
+    # and the order-cancel /cancel command below would otherwise swallow
+    # /cancel typed mid-checkout.
+    app.add_handler(checkout_conv)
+    app.add_handler(weight_conv)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("about", about_command))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("cart", cart_command))
+    app.add_handler(CommandHandler("orders", orders_command))
+    app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("pending", pending_command))
+    app.add_handler(CommandHandler("shipto", shipto_command))
+    app.add_handler(CommandHandler("confirm", confirm))
+    app.add_handler(CommandHandler("reply", reply_command))
+    app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
+    app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
+    app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
+    app.add_handler(CallbackQueryHandler(weight_adjust, pattern="^wadj:"))
+    app.add_handler(CallbackQueryHandler(weight_add_to_cart, pattern="^wadd:"))
+    app.add_handler(CallbackQueryHandler(noop_callback, pattern="^noop$"))
+    app.add_handler(CallbackQueryHandler(view_cart, pattern="^cart:view$"))
+    app.add_handler(CallbackQueryHandler(clear_cart, pattern="^cart:clear$"))
+    app.add_handler(CallbackQueryHandler(back_to_menu, pattern="^menu:back$"))
+    app.add_handler(CallbackQueryHandler(hub_orders, pattern="^hub:orders$"))
+    app.add_handler(CallbackQueryHandler(hub_help, pattern="^hub:help$"))
+    app.add_handler(CallbackQueryHandler(hub_contact, pattern="^hub:contact$"))
+    app.add_handler(CallbackQueryHandler(hub_about, pattern="^hub:about$"))
+    app.add_handler(CallbackQueryHandler(hub_home, pattern="^hub:home$"))
+    # Last, so checkout and weight entry get typed text first.
+    app.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, contact_message)
+    )
+    return app
 
 
 def main():
@@ -763,51 +885,7 @@ def main():
         raise SystemExit(1)
 
     try:
-        app = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
-
-        checkout_conv = ConversationHandler(
-            entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
-            states={
-                SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
-                SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],
-            },
-            fallbacks=[CommandHandler("cancel", checkout_cancel)],
-        )
-
-        weight_conv = ConversationHandler(
-            entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
-            states={
-                WEIGHT_ENTRY: [MessageHandler(filters.TEXT & ~filters.COMMAND, weight_manual_receive)],
-            },
-            fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
-        )
-
-        app.add_handler(CommandHandler("start", start))
-        app.add_handler(CommandHandler("about", about_command))
-        app.add_handler(CommandHandler("help", help_command))
-        app.add_handler(CommandHandler("cart", cart_command))
-        app.add_handler(CommandHandler("orders", orders_command))
-        app.add_handler(CommandHandler("cancel", cancel_command))
-        app.add_handler(CommandHandler("pending", pending_command))
-        app.add_handler(CommandHandler("shipto", shipto_command))
-        app.add_handler(CommandHandler("confirm", confirm))
-        app.add_handler(checkout_conv)
-        app.add_handler(weight_conv)
-        app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
-        app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
-        app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
-        app.add_handler(CallbackQueryHandler(weight_adjust, pattern="^wadj:"))
-        app.add_handler(CallbackQueryHandler(weight_add_to_cart, pattern="^wadd:"))
-        app.add_handler(CallbackQueryHandler(noop_callback, pattern="^noop$"))
-        app.add_handler(CallbackQueryHandler(view_cart, pattern="^cart:view$"))
-        app.add_handler(CallbackQueryHandler(clear_cart, pattern="^cart:clear$"))
-        app.add_handler(CallbackQueryHandler(back_to_menu, pattern="^menu:back$"))
-        app.add_handler(CallbackQueryHandler(hub_orders, pattern="^hub:orders$"))
-        app.add_handler(CallbackQueryHandler(hub_help, pattern="^hub:help$"))
-        app.add_handler(CallbackQueryHandler(hub_contact, pattern="^hub:contact$"))
-        app.add_handler(CallbackQueryHandler(hub_about, pattern="^hub:about$"))
-        app.add_handler(CallbackQueryHandler(hub_home, pattern="^hub:home$"))
-
+        app = build_application(config.TELEGRAM_BOT_TOKEN)
         logger.info("Bot starting (polling)...")
         # bootstrap_retries=-1 makes the initial connection retry indefinitely
         # (with backoff) instead of dying on the first network blip at startup.
