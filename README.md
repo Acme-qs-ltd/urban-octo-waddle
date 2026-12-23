@@ -35,12 +35,19 @@ set `WEIGHTED_STOCK_IN_GRAMS=0` and those items are left alone.
 The `Orders` tab gains a 13th column, `stock_items`; the bot adds the header
 itself on the first order.
 
-## Carts
+## Carts and prices
 
 Baskets are saved to `carts.json` on every change and restored on startup, so
 a restart or redeploy doesn't empty them. A basket untouched for 7 days is
 dropped. With Docker both this file and the payment state live in the `/data`
 volume, so keep that volume when you redeploy.
+
+The Sheet is the price list. A cart is re-priced from it whenever the buyer
+opens the cart and again at checkout, and the buyer is shown any change
+(`Logo Tee: £18.00 → £20.00`) before an order is placed. If a price moves
+while they are typing their address, no order is placed until they have seen
+the new total. Items you delete from the Sheet, or leave without a price, are
+removed from carts with a note to the buyer.
 
 ## Admin commands
 

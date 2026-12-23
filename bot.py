@@ -87,6 +87,7 @@ def load_carts() -> int:
                 {
                     "id": str(i["id"]), "name": str(i["name"]), "price_gbp": float(i["price_gbp"]),
                     "qty": int(i["qty"]), "units": float(i.get("units", 1)),
+                    **({"grams": float(i["grams"])} if i.get("grams") is not None else {}),
                 }
                 for i in entry["items"]
             ]
@@ -156,6 +157,76 @@ def _left_text(product: dict, available: float) -> str:
     if available <= 0:
         return f"{product.get('name', 'That item')} has sold out"
     return f"only {available:g}{unit} of {product.get('name', 'that item')} left"
+
+
+def reprice_cart(user_id: int, fresh: bool = False) -> list[str]:
+    """
+    Bring a cart's prices in line with the Sheet. Prices are captured when an
+    item is added, and carts now outlive restarts, so they can go stale.
+
+    Items that can no longer be sold as they were added are removed. Returns
+    one line per change for the buyer; an empty list means nothing changed.
+    With fresh=True the Sheet is re-read rather than served from the cache.
+    """
+    cart = _cart(user_id)
+    if not cart:
+        return []
+    if fresh:
+        sheets.refresh_products()
+
+    notes, kept = [], []
+    for item in cart:
+        product = sheets.get_product(item["id"])
+        gone = f"{item['name']} is no longer available and was removed"
+        if not product:
+            notes.append(gone)
+            continue
+
+        grams = item.get("grams")
+        try:
+            if sheets.is_weighted_product(product):
+                tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
+                if grams is None:
+                    # Added as a fixed-price item, or saved before grams were recorded.
+                    notes.append(gone)
+                    continue
+                if grams < tiers[0][0]:
+                    notes.append(
+                        f"{item['name']} was removed: the minimum is now {tiers[0][0]:g}g"
+                    )
+                    continue
+                price = sheets.price_for_weight(tiers, grams)
+                name = f"{product['name']} ({grams:g}g)"
+            else:
+                if grams is not None:
+                    notes.append(gone)  # now sold as a fixed-price item
+                    continue
+                price = round(float(product["price_gbp"]), 2)
+                name = str(product["name"])
+            if price <= 0:
+                raise ValueError("no price")
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Product %s has no usable price in the Sheet", item["id"])
+            notes.append(gone)
+            continue
+
+        old = round(float(item["price_gbp"]), 2)
+        if price != old:
+            each = " each" if item["qty"] > 1 else ""
+            notes.append(f"{name}: £{old:.2f} → £{price:.2f}{each}")
+        item["price_gbp"], item["name"] = price, name
+        kept.append(item)
+
+    if notes or len(kept) != len(cart):
+        CARTS[user_id] = kept
+        save_carts(user_id)
+    return notes
+
+
+def _changes_text(notes: list[str]) -> str:
+    if not notes:
+        return ""
+    return "Your cart was updated to current prices:\n" + "\n".join(f"• {n}" for n in notes) + "\n\n"
 
 
 def _main_menu_keyboard():
@@ -571,6 +642,7 @@ async def weight_add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "price_gbp": total,
             "qty": 1,
             "units": grams if tracked else 0,
+            "grams": grams,
         }
     )
     save_carts(update.effective_user.id)
@@ -586,13 +658,16 @@ async def noop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def view_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    notes = reprice_cart(update.effective_user.id)
     cart = _cart(update.effective_user.id)
     keyboard_rows = []
     if cart:
         keyboard_rows.append([InlineKeyboardButton("✅ Checkout", callback_data="checkout:start")])
         keyboard_rows.append([InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")])
     keyboard_rows.append([InlineKeyboardButton("⬅ Back to menu", callback_data="menu:back")])
-    await query.edit_message_text(_cart_text(cart), reply_markup=InlineKeyboardMarkup(keyboard_rows))
+    await query.edit_message_text(
+        _changes_text(notes) + _cart_text(cart), reply_markup=InlineKeyboardMarkup(keyboard_rows)
+    )
 
 
 async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -606,10 +681,18 @@ async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def checkout_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    # Re-read the Sheet so the buyer agrees to today's prices before going further.
+    notes = reprice_cart(update.effective_user.id, fresh=True)
     cart = _cart(update.effective_user.id)
     if not cart:
-        await query.edit_message_text("Your cart is empty.")
+        await query.edit_message_text(_changes_text(notes) + "Your cart is empty.")
         return ConversationHandler.END
+    if notes:
+        await query.edit_message_text(
+            _changes_text(notes) + _cart_text(cart) + "\n\nIf that's OK, what name should we ship to? "
+            "Or send /cancel to stop."
+        )
+        return SHIPPING_NAME
     await query.edit_message_text("What name should we ship to?")
     return SHIPPING_NAME
 
@@ -633,7 +716,33 @@ async def checkout_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    # Last check against the Sheet. If a price moved while the buyer was typing
+    # their address, stop and show them: nobody is charged a total they haven't seen.
+    try:
+        notes = reprice_cart(user.id, fresh=True)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not re-price cart for user %s", user.id)
+        await update.message.reply_text(
+            "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
+            "is still saved. Please open /cart and try checkout again in a minute."
+        )
+        return
     cart = _cart(user.id)
+    if not cart:
+        await update.message.reply_text(_changes_text(notes) + "Your cart is empty, so no order was placed.")
+        return
+    if notes:
+        await update.message.reply_text(
+            _changes_text(notes) + _cart_text(cart)
+            + "\n\nNo order has been placed yet. Tap Checkout to go ahead at these prices.",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("✅ Checkout", callback_data="checkout:start")],
+                    [InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")],
+                ]
+            ),
+        )
+        return
     total_gbp = round(_cart_total(cart), 2)
     # The letter prefix stops Sheets / gspread reading an all-digit id as a number.
     order_id = "ord" + uuid.uuid4().hex[:8]
@@ -782,6 +891,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    notes = reprice_cart(update.effective_user.id)
     cart = _cart(update.effective_user.id)
     keyboard = None
     if cart:
@@ -791,7 +901,7 @@ async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")],
             ]
         )
-    await update.message.reply_text(_cart_text(cart), reply_markup=keyboard)
+    await update.message.reply_text(_changes_text(notes) + _cart_text(cart), reply_markup=keyboard)
 
 
 async def orders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

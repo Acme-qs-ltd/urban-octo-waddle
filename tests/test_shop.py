@@ -179,7 +179,7 @@ def test_digest_lists_what_to_ship_with_decrypted_address():
 # stock
 # ---------------------------------------------------------------------------
 
-TEA_100G = [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1, "units": 100}]
+TEA_100G = [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1, "units": 100, "grams": 100.0}]
 
 
 class Tap:
@@ -465,3 +465,142 @@ def test_unwritable_carts_file_does_not_break_the_buyer(monkeypatch):
     tap = Tap(w, 101, "add:tee")
     run(bot.add_to_cart(tap.update, tap.context))
     assert bot.CARTS[101][0]["qty"] == 1 and "Added" in tap.alerts[-1]
+
+
+# ---------------------------------------------------------------------------
+# carts are re-priced from the Sheet
+# ---------------------------------------------------------------------------
+
+class Button(Tap):
+    """A tap on a button whose handler rewrites the message."""
+
+    def __init__(self, world, user_id, data):
+        super().__init__(world, user_id, data)
+        self.shown = []
+        self.update.callback_query.edit_message_text = self._edit
+
+    async def _edit(self, text, **kwargs):
+        self.shown.append(text)
+
+
+def fill_cart(w, user_id=101, tees=1, tea_grams=None):
+    clean_carts()
+    for _ in range(tees):
+        tap = Tap(w, user_id, "add:tee")
+        run(bot.add_to_cart(tap.update, tap.context))
+    if tea_grams:
+        tap = Tap(w, user_id, "wadd:tea")
+        tap.context.user_data["pending_weight"] = {"tea": float(tea_grams)}
+        run(bot.weight_add_to_cart(tap.update, tap.context))
+
+
+def checkout(w, user_id=101):
+    ctx = w.context(user_id)
+    ctx.user_data.update(shipping_name="A", shipping_address="B")
+    run(bot.finalize_order(w.message(user_id, "alice"), ctx))
+
+
+def test_unchanged_prices_check_out_without_any_fuss():
+    w = fresh_world()
+    fill_cart(w, tees=2, tea_grams=150)
+    assert bot.reprice_cart(101) == []
+    checkout(w)
+    assert len(w.orders) == 1 and w.orders[0]["total_gbp"] == 36.0 + 67.5
+
+
+def test_price_rise_is_shown_before_the_buyer_commits():
+    w = fresh_world()
+    fill_cart(w, tees=2)
+    w.products[0]["price_gbp"] = "20.00"
+    start = Button(w, 101, "checkout:start")
+    state = run(bot.checkout_start(start.update, start.context))
+    assert state == bot.SHIPPING_NAME
+    assert "£18.00 → £20.00 each" in start.shown[-1] and "Total: £40.00" in start.shown[-1]
+    checkout(w)  # they carry on: charged the price they were shown
+    assert w.orders[0]["total_gbp"] == 40.0 and "£40.00" in w.messages_to(101)[-1]
+
+
+def test_price_change_while_typing_the_address_stops_the_order():
+    w = fresh_world()
+    fill_cart(w)
+    start = Button(w, 101, "checkout:start")
+    run(bot.checkout_start(start.update, start.context))  # sees £18
+    w.products[0]["price_gbp"] = "25.00"                  # owner edits the Sheet
+    checkout(w)
+    assert w.orders == [] and w.stock("tee") == 2          # nothing placed, nothing reserved
+    text = w.messages_to(101)[-1]
+    assert "£18.00 → £25.00" in text and "No order has been placed" in text and "Send exactly" not in text
+    assert w.messages_to(ADMIN) == []
+    checkout(w)                                            # second go, now informed
+    assert w.orders[0]["total_gbp"] == 25.0
+
+
+def test_price_drop_is_passed_on():
+    w = fresh_world()
+    fill_cart(w)
+    w.products[0]["price_gbp"] = "15.00"
+    view = Button(w, 101, "cart:view")
+    run(bot.view_cart(view.update, view.context))
+    assert "£18.00 → £15.00" in view.shown[-1] and "Total: £15.00" in view.shown[-1]
+    assert bot.reprice_cart(101) == []  # told once, not on every view
+
+
+def test_weighted_item_follows_new_tier_prices():
+    w = fresh_world()
+    fill_cart(w, tees=0, tea_grams=150)  # 150g at the 100g tier, £0.45/g = £67.50
+    w.products[1]["weight_tiers"] = "50:0.60;100:0.50;250:0.40"
+    notes = bot.reprice_cart(101)
+    assert notes == ["Assam Tea (150g): £67.50 → £75.00"]
+    checkout(w)
+    assert w.orders[0]["total_gbp"] == 75.0 and w.stock("tea") == 250
+
+
+def test_weighted_item_below_a_raised_minimum_is_removed():
+    w = fresh_world()
+    fill_cart(w, tees=1, tea_grams=60)
+    w.products[1]["weight_tiers"] = "100:0.45;250:0.40"
+    notes = bot.reprice_cart(101)
+    assert "minimum is now 100g" in notes[0] and [i["id"] for i in bot.CARTS[101]] == ["tee"]
+
+
+def test_delisted_or_unpriced_product_is_removed_and_empty_cart_places_no_order():
+    w = fresh_world()
+    fill_cart(w, tees=1, tea_grams=100)
+    del w.products[1]                    # tea row deleted from the Sheet
+    w.products[0]["price_gbp"] = ""      # tee price blanked
+    checkout(w)
+    assert w.orders == [] and bot.CARTS[101] == []
+    text = w.messages_to(101)[-1]
+    assert text.count("no longer available") == 2 and "no order was placed" in text
+
+
+def test_renamed_product_updates_quietly():
+    w = fresh_world()
+    fill_cart(w)
+    w.products[0]["name"] = "Logo T-Shirt"
+    assert bot.reprice_cart(101) == [] and bot.CARTS[101][0]["name"] == "Logo T-Shirt"
+
+
+def test_restored_cart_is_repriced_and_grams_survive_the_restart():
+    w = fresh_world()
+    fill_cart(w, tees=1, tea_grams=150)
+    restart()
+    assert bot.CARTS[101][1]["grams"] == 150.0 and "grams" not in bot.CARTS[101][0]
+    w.products[0]["price_gbp"] = "21.00"
+    assert bot.reprice_cart(101) == ["Logo Tee: £18.00 → £21.00"]
+    restart()
+    assert bot.CARTS[101][0]["price_gbp"] == 21.0  # the new price was saved
+
+
+def test_checkout_rereads_the_sheet_instead_of_trusting_the_cache(monkeypatch):
+    ws = FakeWorksheet([["id", "name", "price_gbp", "stock", "weight_tiers"], ["tee", "Tee", "18.00", "5", ""]])
+    ws.get_all_records = lambda: [dict(zip(ws.values[0], r)) for r in ws.values[1:]]
+    s = real_sheets(monkeypatch, products=ws)
+    assert s.get_product("tee")["price_gbp"] == "18.00"
+    ws.values[1][2] = "20.00"
+    assert s.get_product("tee")["price_gbp"] == "18.00"   # still cached
+    s.refresh_products()
+    assert s.get_product("tee")["price_gbp"] == "20.00"
+    ws.get_all_records = lambda: (_ for _ in ()).throw(RuntimeError("Sheets down"))
+    s.refresh_products()
+    assert s.get_product("tee")["price_gbp"] == "20.00"   # outage: last good copy, not the sample catalog

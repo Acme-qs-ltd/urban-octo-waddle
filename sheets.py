@@ -172,6 +172,11 @@ def _get_products_rows():
     return rows
 
 
+def refresh_products():
+    """Forget the cached Products tab so the next read comes from the Sheet."""
+    _products_cache["at"] = float("-inf")
+
+
 def _get_orders_rows():
     return _orders_ws().get_all_records()
 

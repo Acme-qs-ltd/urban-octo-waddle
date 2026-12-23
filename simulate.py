@@ -179,7 +179,7 @@ async def main():
     await w.tick()
 
     say("11:40  Bob orders 100g of tea, then asks a question.")
-    bob = await w.place_order(202, "bob", [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1, "units": 100}],
+    bob = await w.place_order(202, "bob", [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1, "units": 100, "grams": 100.0}],
                               "Bob Jones", "2 Low Rd, York YO1 2BB")
     await bot.relay_message(w.message(202, "bob", "Do you ship to Ireland?"), w.context(202))
 
