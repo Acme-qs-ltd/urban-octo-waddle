@@ -10,7 +10,8 @@ and the bot runs the shop on its own. The owner's job is packing parcels.
 | Browse, cart, checkout, payment instructions | Bot |
 | Spotting the payment on-chain and matching it to the order | Bot, every minute |
 | Marking the order paid and telling the buyer | Bot |
-| Expiring orders nobody paid (24h) | Bot |
+| Taking stock when an order is placed; sold-out items leave the menu | Bot |
+| Expiring orders nobody paid (24h) and putting their stock back | Bot |
 | Forwarding customer questions to you | Bot |
 | Morning briefing: what to ship, addresses, low stock (08:00) | Bot |
 | Packing and posting | **You** |
@@ -22,6 +23,18 @@ and the bot runs the shop on its own. The owner's job is packing parcels.
 Payments are matched by amount: every order gets a unique number of satoshis,
 so the buyer must send the exact figure shown.
 
+## Stock
+
+The `stock` column is a count for fixed-price products and **grams** for
+by-weight products (ones with `weight_tiers`). Stock is taken the moment an
+order is placed, so the last item can't be sold twice while someone is paying,
+and returned if the order is cancelled or expires. Buyers can't add more to
+their cart than is left. If your by-weight `stock` column is not in grams,
+set `WEIGHTED_STOCK_IN_GRAMS=0` and those items are left alone.
+
+The `Orders` tab gains a 13th column, `stock_items`; the bot adds the header
+itself on the first order.
+
 ## Admin commands
 
 - `/today` the briefing on demand
@@ -32,7 +45,7 @@ so the buyer must send the exact figure shown.
 
 1. Google Sheet with two tabs:
    - `Products`: `id, name, description, price_gbp, category, image_url, stock, weight_tiers`
-   - `Orders`: `order_id, telegram_user_id, telegram_username, items, total_gbp, btc_amount, btc_address, status, shipping_name, shipping_address, created_at, paid_at`
+   - `Orders`: `order_id, telegram_user_id, telegram_username, items, total_gbp, btc_amount, btc_address, status, shipping_name, shipping_address, created_at, paid_at, stock_items`
 2. Share the Sheet (Editor) with the service account's email.
 3. Copy `.env.example` to `.env` and fill it in.
 4. `pip install -r requirements.txt` then `python bot.py`.
@@ -57,5 +70,5 @@ Set the `.env` values as the host's secrets rather than committing them.
 ## Known limits
 
 - Carts are held in memory and reset if the bot restarts.
-- Stock is not reduced automatically when an order is paid.
+- Edit stock in the Sheet whenever you like; the bot reads the live figure at checkout.
 - One receive address is reused for every order.

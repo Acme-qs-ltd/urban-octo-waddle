@@ -243,6 +243,10 @@ async def expire_orders(bot, pending: list, state: dict):
         if not is_expired(order, now, config.ORDER_EXPIRY_HOURS):
             continue
         await asyncio.to_thread(sheets.update_order_status, order_id, "expired")
+        try:
+            await asyncio.to_thread(sheets.release_stock, order.get("stock_items"))
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not return stock for expired order %s", order_id)
         await _notify(
             bot, order.get("telegram_user_id"),
             f"⌛ Order {order_id} expired because no payment arrived. "
@@ -285,7 +289,10 @@ def build_digest(orders: list, low_stock: list, now: datetime) -> str:
     if low_stock:
         lines.append("")
         lines.append("🔻 Low stock:")
-        lines.extend(f"{p.get('name')}: {p.get('stock') or 0} left" for p in low_stock)
+        lines.extend(
+            f"{p.get('name')}: {sheets.stock_of(p):g}{'g' if sheets.is_weighted_product(p) else ''} left"
+            for p in low_stock
+        )
     return "\n".join(lines)
 
 

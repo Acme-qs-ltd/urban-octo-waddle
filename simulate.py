@@ -45,7 +45,7 @@ class World:
             {"id": "tee", "name": "Logo Tee", "description": "", "price_gbp": "18.00",
              "category": "Apparel", "image_url": "", "stock": "2", "weight_tiers": ""},
             {"id": "tea", "name": "Assam Tea", "description": "", "price_gbp": "",
-             "category": "Tea", "image_url": "", "stock": "40",
+             "category": "Tea", "image_url": "", "stock": "400",
              "weight_tiers": "50:0.50;100:0.45;250:0.40"},
         ]
         self.txs = []
@@ -62,7 +62,8 @@ class World:
         sheets.get_order = lambda oid: next((dict(o) for o in self.orders if o["order_id"] == oid), None)
         sheets.append_order = lambda order: self.orders.append(dict(order))
         sheets.update_order_status = self._update
-        sheets.get_low_stock_products = lambda t: [p for p in self.products if int(p["stock"]) <= t]
+        sheets._get_products_rows = lambda: self.products
+        sheets.adjust_stock = self._adjust_stock
         sheets.get_product = lambda pid: next((p for p in self.products if p["id"] == pid), None)
         bitcoin_payment.get_btc_gbp_rate = lambda: 80_000.0
         bitcoin_payment.fetch_address_txs = lambda base, addr: list(self.txs)
@@ -77,6 +78,18 @@ class World:
                     order["paid_at"] = paid_at
                 return True
         return False
+
+    def _adjust_stock(self, deltas, strict=True):
+        shortfalls, levels = sheets.plan_stock_change(self.products, deltas, strict)
+        if shortfalls:
+            return shortfalls
+        for product in self.products:
+            if product["id"] in levels:
+                product["stock"] = str(levels[product["id"]])
+        return []
+
+    def stock(self, product_id):
+        return sheets.stock_of(sheets.get_product(product_id))
 
     async def _send(self, chat_id, text, **kwargs):
         chat_id = int(chat_id)
@@ -154,6 +167,8 @@ async def main():
     alice = await w.place_order(101, "alice", [{"id": "tee", "name": "Logo Tee", "price_gbp": 18.0, "qty": 1}],
                                 "Alice Smith", "1 High St, Leeds LS1 1AA")
 
+    print(f"\n      Stock now: Logo Tee {w.stock('tee'):g}, Assam Tea {w.stock('tea'):g}g")
+
     say("09:15  Alice pays. The bot sees it in the mempool on its next one-minute check.")
     tx = w.pay(automation.order_sats(alice))
     await w.tick()
@@ -163,9 +178,11 @@ async def main():
     await w.tick()
 
     say("11:40  Bob orders 100g of tea, then asks a question.")
-    bob = await w.place_order(202, "bob", [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1}],
+    bob = await w.place_order(202, "bob", [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1, "units": 100}],
                               "Bob Jones", "2 Low Rd, York YO1 2BB")
     await bot.relay_message(w.message(202, "bob", "Do you ship to Ireland?"), w.context(202))
+
+    print(f"\n      Stock now: Logo Tee {w.stock('tee'):g}, Assam Tea {w.stock('tea'):g}g (100g held for Bob)")
 
     say("12:05  Admin replies to that message from their phone.")
     forwarded = SimpleNamespace(text=w.messages_to(ADMIN)[-1])
@@ -175,9 +192,10 @@ async def main():
     w.pay(12_345, confirmed=True)
     await w.tick()
 
-    say("Next day 11:40  Bob never paid. His order expires on its own.")
+    say("Next day 11:40  Bob never paid. His order expires and his tea goes back on sale.")
     w.age_order(bob["order_id"], 25)
     await w.tick()
+    print(f"\n      Stock now: Logo Tee {w.stock('tee'):g}, Assam Tea {w.stock('tea'):g}g")
 
     say("08:00  The morning briefing: this is the admin's whole to-do list.")
     await automation.send_digest(SimpleNamespace(bot=w.bot))
@@ -188,6 +206,7 @@ async def main():
     say("Final order book:")
     for order in w.orders:
         print(f"      {order['order_id']}  {order['status']:<8}  £{order['total_gbp']:.2f}  {order['items']}")
+    print(f"      Stock: Logo Tee {w.stock('tee'):g}, Assam Tea {w.stock('tea'):g}g")
 
 
 if __name__ == "__main__":

@@ -77,6 +77,29 @@ def _cart_text(cart: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _units_in_cart(cart: list[dict], product_id) -> float:
+    """Stock units (count, or grams for by-weight items) of one product in a cart."""
+    return sum(
+        float(item.get("units", 1)) * item["qty"] for item in cart if item["id"] == product_id
+    )
+
+
+def _cart_needs(cart: list[dict]) -> dict:
+    needs: dict = {}
+    for item in cart:
+        units = float(item.get("units", 1)) * item["qty"]
+        if units:
+            needs[item["id"]] = needs.get(item["id"], 0.0) + units
+    return needs
+
+
+def _left_text(product: dict, available: float) -> str:
+    unit = "g" if sheets.is_weighted_product(product) else ""
+    if available <= 0:
+        return f"{product.get('name', 'That item')} has sold out"
+    return f"only {available:g}{unit} of {product.get('name', 'that item')} left"
+
+
 def _main_menu_keyboard():
     categories = sheets.get_categories()
     keyboard = [[InlineKeyboardButton(c, callback_data=f"cat:{c}")] for c in categories]
@@ -317,6 +340,12 @@ async def add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     cart = _cart(update.effective_user.id)
+    available = sheets.stock_of(product)
+    if _units_in_cart(cart, product_id) + 1 > available:
+        await query.answer(
+            f"Sorry, {_left_text(product, available)}, so we can't add another.", show_alert=True
+        )
+        return
     for item in cart:
         if item["id"] == product_id:
             item["qty"] += 1
@@ -328,6 +357,7 @@ async def add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "name": product["name"],
                 "price_gbp": float(product["price_gbp"]),
                 "qty": 1,
+                "units": 1,
             }
         )
     await query.answer(f"Added {product['name']} to cart ✅")
@@ -357,6 +387,8 @@ def _render_weighted_product(product: dict, tiers: list, grams: float):
         f"{product.get('description', '')}\n\n"
         f"{tier_lines}"
     )
+    if sheets.tracks_stock(product):
+        text += f"\n\nIn stock: {sheets.stock_of(product):g}g"
 
     step = tiers[0][0]
     keyboard = InlineKeyboardMarkup(
@@ -464,12 +496,22 @@ async def weight_add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE)
     total = sheets.price_for_weight(tiers, grams)
 
     cart = _cart(update.effective_user.id)
+    tracked = sheets.tracks_stock(product)
+    if tracked:
+        available = sheets.stock_of(product)
+        if _units_in_cart(cart, product_id) + grams > available:
+            await query.answer(
+                f"Sorry, {_left_text(product, available)} (counting what's already in your cart).",
+                show_alert=True,
+            )
+            return
     cart.append(
         {
             "id": product_id,
             "name": f"{product['name']} ({grams:g}g)",
             "price_gbp": total,
             "qty": 1,
+            "units": grams if tracked else 0,
         }
     )
     await query.answer(f"Added {grams:g}g of {product['name']} to cart ✅")
@@ -551,6 +593,26 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     items_summary = "; ".join(f"{i['name']} x{i['qty']}" for i in cart)
 
+    # Take the stock now, so two buyers can't both be sold the last one while
+    # each is paying. It goes back if the order is cancelled or expires.
+    needs = _cart_needs(cart)
+    try:
+        shortfalls = sheets.reserve_stock(needs)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not reserve stock for order %s", order_id)
+        await update.message.reply_text(
+            "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
+            "is still saved. Please open /cart and try checkout again in a minute."
+        )
+        return
+    if shortfalls:
+        problems = "; ".join(_left_text(row, have) for row, have in shortfalls)
+        await update.message.reply_text(
+            f"Sorry, someone got there first: {problems}. No order was placed, so please don't "
+            f"send any payment. Open /cart, clear it and add what's still available."
+        )
+        return
+
     shipping_name = context.user_data.get("shipping_name", "")
     shipping_address = context.user_data.get("shipping_address", "")
 
@@ -568,11 +630,16 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "shipping_address": crypto_utils.encrypt(shipping_address),
         "created_at": created_at,
         "paid_at": "",
+        "stock_items": sheets.format_stock_items(needs),
     }
     try:
         sheets.append_order(order)
     except Exception:  # noqa: BLE001
         logger.exception("Could not record order %s", order_id)
+        try:
+            sheets.release_stock(order["stock_items"])
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not return stock for unrecorded order %s", order_id)
         await update.message.reply_text(
             "Sorry, we couldn't record your order just now, so please don't send any payment. "
             "Your cart is still saved. Open /cart and try checkout again in a minute."
@@ -762,8 +829,21 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paid_at = datetime.now(timezone.utc).isoformat()
     sheets.update_order_status(order_id, "paid", paid_at=paid_at)
 
+    note = ""
+    if order.get("status") in ("expired", "cancelled") and order.get("stock_items"):
+        # Its stock was put back on sale when it lapsed, so take it again.
+        try:
+            sheets.retake_stock(order["stock_items"])
+            note = (
+                f"\n\nThis order had {order['status']}, so its stock was back on sale. "
+                f"I've taken it out again. Check the Products tab in case it was sold meanwhile."
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not retake stock for %s", order_id)
+            note = "\n\n⚠️ Couldn't update stock for this order. Please adjust the Products tab by hand."
+
     await update.message.reply_text(
-        f"Order {order_id} marked paid ✅", reply_markup=automation.ship_keyboard(order_id)
+        f"Order {order_id} marked paid ✅{note}", reply_markup=automation.ship_keyboard(order_id)
     )
 
     try:

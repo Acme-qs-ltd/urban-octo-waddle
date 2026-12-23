@@ -36,6 +36,10 @@ DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "8"))
 TIMEZONE = os.getenv("TIMEZONE", "Europe/London")
 # Products at or below this stock level are flagged in the briefing.
 LOW_STOCK_THRESHOLD = int(os.getenv("LOW_STOCK_THRESHOLD", "3"))
+# By-weight products: is their `stock` column in grams? Leave on to have stock
+# reduced by the grams sold. Set to 0 if that column is not grams; by-weight
+# items are then never reduced or checked.
+WEIGHTED_STOCK_IN_GRAMS = os.getenv("WEIGHTED_STOCK_IN_GRAMS", "1").lower() not in ("0", "false", "no")
 # Small local file remembering which transactions have been handled.
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 

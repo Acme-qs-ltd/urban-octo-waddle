@@ -172,4 +172,213 @@ def test_digest_lists_what_to_ship_with_decrypted_address():
     w.orders[0].update(status="paid", paid_at=datetime.now(timezone.utc).isoformat())
     run(automation.send_digest(SimpleNamespace(bot=w.bot)))
     digest = w.messages_to(ADMIN)[-1]
-    assert "TO SHIP TODAY: 1" in digest and "1 High St" in digest and "Logo Tee: 2 left" in digest
+    assert "TO SHIP TODAY: 1" in digest and "1 High St" in digest and "Logo Tee: 1 left" in digest  # one of two reserved
+
+
+# ---------------------------------------------------------------------------
+# stock
+# ---------------------------------------------------------------------------
+
+TEA_100G = [{"id": "tea", "name": "Assam Tea (100g)", "price_gbp": 45.0, "qty": 1, "units": 100}]
+
+
+class Tap:
+    """A buyer tapping an inline button."""
+
+    def __init__(self, world, user_id, data):
+        self.alerts = []
+        query = SimpleNamespace(data=data, answer=self._answer)
+        self.update = SimpleNamespace(
+            callback_query=query, effective_user=SimpleNamespace(id=user_id, username="u"),
+            effective_chat=SimpleNamespace(id=user_id),
+        )
+        self.context = world.context(user_id)
+
+    async def _answer(self, text=None, **kwargs):
+        self.alerts.append(text)
+
+
+def test_checkout_takes_stock_and_last_unit_cannot_be_sold_twice():
+    w = fresh_world()
+    w.products[0]["stock"] = "1"
+    assert run(w.place_order(101, "alice", TEE, "Alice", "1 High St"))
+    assert w.stock("tee") == 0 and w.orders[0]["stock_items"] == "tee:1"
+    assert run(w.place_order(202, "bob", TEE, "Bob", "2 Low Rd")) is None
+    text = " ".join(w.messages_to(202))
+    assert "sold out" in text and "don't" in text and "Send exactly" not in text
+    assert len(w.orders) == 1 and bot.CARTS[202]
+
+
+def test_sold_out_product_leaves_the_menu():
+    w = fresh_world()
+    w.products[0]["stock"] = "1"
+    run(w.place_order(101, "alice", TEE, "Alice", "1 High St"))
+    assert "Apparel" not in simulate.sheets.get_categories()
+    assert simulate.sheets.get_products("Apparel") == []
+
+
+def test_cannot_add_more_to_cart_than_is_in_stock():
+    w = fresh_world()  # two tees in stock
+    bot.CARTS[101] = []
+    for _ in range(3):
+        tap = Tap(w, 101, "add:tee")
+        run(bot.add_to_cart(tap.update, tap.context))
+    assert bot.CARTS[101][0]["qty"] == 2 and "only 2" in tap.alerts[-1]
+
+
+def test_weighted_item_is_stocked_in_grams():
+    w = fresh_world()  # 400g of tea
+    bot.CARTS[101] = []
+    tap = Tap(w, 101, "wadd:tea")
+    tap.context.user_data["pending_weight"] = {"tea": 250.0}
+    run(bot.weight_add_to_cart(tap.update, tap.context))
+    run(bot.weight_add_to_cart(tap.update, tap.context))  # 500g > 400g
+    assert len(bot.CARTS[101]) == 1 and "only 400g" in tap.alerts[-1]
+    ctx = w.context(101)
+    ctx.user_data.update(shipping_name="A", shipping_address="B")
+    run(bot.finalize_order(w.message(101, "alice"), ctx))
+    assert w.stock("tea") == 150 and w.orders[0]["stock_items"] == "tea:250"
+
+
+def test_weighted_item_below_smallest_portion_counts_as_sold_out():
+    w = fresh_world()
+    w.products[1]["stock"] = "40"  # smallest tier is 50g
+    assert "Tea" not in simulate.sheets.get_categories()
+
+
+def test_weighted_stock_can_be_switched_off():
+    w = fresh_world()
+    simulate.config.WEIGHTED_STOCK_IN_GRAMS = False
+    try:
+        w.products[1]["stock"] = "10"  # a unit count, not grams
+        bot.CARTS[101] = []
+        tap = Tap(w, 101, "wadd:tea")
+        tap.context.user_data["pending_weight"] = {"tea": 250.0}
+        run(bot.weight_add_to_cart(tap.update, tap.context))
+        assert bot.CARTS[101][0]["units"] == 0 and "Tea" in simulate.sheets.get_categories()
+        ctx = w.context(101)
+        ctx.user_data.update(shipping_name="A", shipping_address="B")
+        run(bot.finalize_order(w.message(101, "alice"), ctx))
+        assert w.stock("tea") == 10 and w.orders[0]["stock_items"] == ""
+    finally:
+        simulate.config.WEIGHTED_STOCK_IN_GRAMS = True
+
+
+def test_cancelled_and_expired_orders_give_their_stock_back():
+    w = fresh_world()
+    run(w.tick())
+    a = run(w.place_order(101, "alice", TEE, "Alice", "1 High St"))
+    b = run(w.place_order(202, "bob", TEA_100G, "Bob", "2 Low Rd"))
+    assert (w.stock("tee"), w.stock("tea")) == (1, 300)
+    run(bot.cancel_command(w.message(101, "alice"), w.context(101, [a["order_id"]])))
+    assert w.stock("tee") == 2
+    w.age_order(b["order_id"], 25)
+    run(w.tick())
+    assert w.stock("tea") == 400
+    run(w.tick())
+    assert w.stock("tea") == 400  # given back once, not every minute
+
+
+def test_paid_order_keeps_its_stock():
+    w = fresh_world()
+    run(w.tick())
+    placed = run(w.place_order(101, "alice", TEE, "Alice", "1 High St"))
+    w.pay(automation.order_sats(placed), confirmed=True)
+    w.age_order(placed["order_id"], 25)
+    run(w.tick())
+    run(w.tick())
+    assert w.orders[0]["status"] == "paid" and w.stock("tee") == 1
+
+
+def test_stock_goes_back_if_the_order_could_not_be_recorded():
+    w = fresh_world()
+
+    def broken(_):
+        raise RuntimeError("Sheets is down")
+
+    simulate.sheets.append_order = broken
+    run(w.place_order(101, "alice", TEE, "Alice", "1 High St"))
+    assert w.stock("tee") == 2
+
+
+def test_manually_confirming_an_expired_order_takes_its_stock_again():
+    w = fresh_world()
+    run(w.tick())
+    placed = run(w.place_order(101, "alice", TEE, "Alice", "1 High St"))
+    w.age_order(placed["order_id"], 25)
+    run(w.tick())
+    assert w.stock("tee") == 2
+    run(bot.confirm(w.message(ADMIN, "admin"), w.context(ADMIN, [placed["order_id"]])))
+    assert w.stock("tee") == 1 and "back on sale" in w.messages_to(ADMIN)[-1]
+
+
+def test_stock_items_round_trip_and_never_go_negative():
+    s = simulate.sheets
+    assert s.parse_stock_items(s.format_stock_items({"tee": 2, "tea": 150.5})) == {"tee": 2.0, "tea": 150.5}
+    assert s.parse_stock_items("") == {} and s.parse_stock_items(None) == {}
+    rows = [{"id": "tee", "name": "Tee", "stock": "1"}]
+    assert s.plan_stock_change(rows, {"tee": -5}, strict=False) == ([], {"tee": 0})
+    short, levels = s.plan_stock_change(rows, {"tee": -5}, strict=True)
+    assert short[0][1] == 1 and levels == {}
+
+
+class FakeWorksheet:
+    def __init__(self, values):
+        self.values = values
+        self.writes = 0
+
+    def get_all_values(self):
+        return [list(r) for r in self.values]
+
+    def row_values(self, row):
+        return list(self.values[row - 1])
+
+    def batch_update(self, updates):
+        from gspread.utils import a1_to_rowcol
+        self.writes += 1
+        for u in updates:
+            row, col = a1_to_rowcol(u["range"])
+            self.values[row - 1][col - 1] = u["values"][0][0]
+
+    def update_cell(self, row, col, value):
+        line = self.values[row - 1]
+        line.extend([""] * (col - len(line)))
+        line[col - 1] = value
+
+    def append_row(self, row, value_input_option=None):
+        self.values.append(list(row))
+
+
+def real_sheets(monkeypatch, products=None, orders=None):
+    """The genuine sheets module, talking to fake worksheets."""
+    import importlib
+    import sheets as module
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "_products_ws", lambda: products)
+    monkeypatch.setattr(module, "_orders_ws", lambda: orders)
+    return module
+
+
+def test_real_stock_write_updates_only_the_stock_cell(monkeypatch):
+    ws = FakeWorksheet([
+        ["id", "name", "description", "price_gbp", "category", "image_url", "stock", "weight_tiers"],
+        ["tee", "Logo Tee", "", "18.00", "Apparel", "", "2", ""],
+        ["tea", "Assam Tea", "", "", "Tea", "", "400", "50:0.50"],
+    ])
+    s = real_sheets(monkeypatch, products=ws)
+    assert s.reserve_stock({"tee": 1, "tea": 150.5}) == []
+    assert ws.values[1] == ["tee", "Logo Tee", "", "18.00", "Apparel", "", 1, ""]
+    assert ws.values[2][6] == 249.5 and ws.writes == 1
+    short = s.reserve_stock({"tee": 1, "tea": 300})  # tea is short: nothing at all is taken
+    assert [row["id"] for row, _ in short] == ["tea"] and ws.values[1][6] == 1 and ws.writes == 1
+    s.release_stock("tee:1;tea:150.5")
+    assert (ws.values[1][6], ws.values[2][6]) == (2, 400)
+
+
+def test_real_order_write_adds_the_stock_column_header_once(monkeypatch):
+    import sheets as module
+    ws = FakeWorksheet([list(module.ORDER_HEADERS[:-1])])
+    s = real_sheets(monkeypatch, orders=ws)
+    s.append_order({"order_id": "ord1", "stock_items": "tee:1"})
+    assert ws.values[0][-1] == "stock_items" and len(ws.values[0]) == 13
+    assert ws.values[1][0] == "ord1" and ws.values[1][12] == "tee:1"
