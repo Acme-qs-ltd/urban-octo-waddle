@@ -50,7 +50,12 @@ the new total; their name and address are kept, so going ahead is one tap.
 
 Those details are saved with the cart, encrypted with `SHEET_ENCRYPTION_KEY`
 like the Sheet, so they also survive a restart. They are deleted as soon as
-the order is placed or the cart is cleared, and expire with an abandoned cart. Items you delete from the Sheet, or leave without a price, are
+the order is placed or the cart is cleared, and expire with an abandoned cart.
+
+A checkout that is half-finished when the bot restarts carries on: the buyer
+answers the question still on their screen (name or address) and is not asked
+anything twice. A checkout question left unanswered for 60 minutes lapses, so
+a message sent later is treated as a message to the shop, not as a name. Items you delete from the Sheet, or leave without a price, are
 removed from carts with a note to the buyer.
 
 ## Admin commands
@@ -87,6 +92,6 @@ Set the `.env` values as the host's secrets rather than committing them.
 
 ## Known limits
 
-- A buyer who is part-way through typing their address when the bot restarts has to tap Checkout again. Their cart is kept.
+- A buyer typing a custom weight when the bot restarts has to tap "Enter Quantity Manually" again.
 - Edit stock in the Sheet whenever you like; the bot reads the live figure at checkout.
 - One receive address is reused for every order.

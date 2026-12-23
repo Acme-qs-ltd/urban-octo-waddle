@@ -45,6 +45,8 @@ STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 # Where baskets are kept so they survive a restart, and how long an untouched
 # basket is kept before it is dropped.
 CARTS_FILE = os.getenv("CARTS_FILE", "carts.json")
+# A checkout question left unanswered this long lapses (the cart is kept).
+CHECKOUT_TIMEOUT_MINUTES = float(os.getenv("CHECKOUT_TIMEOUT_MINUTES", "60"))
 CART_TTL_DAYS = float(os.getenv("CART_TTL_DAYS", "7"))
 
 REQUIRED = ["TELEGRAM_BOT_TOKEN", "BTC_RECEIVE_ADDRESS", "ADMIN_CHAT_ID", "GOOGLE_SHEET_ID", "SHEET_ENCRYPTION_KEY"]

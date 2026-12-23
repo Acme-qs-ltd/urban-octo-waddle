@@ -399,6 +399,7 @@ def clean_carts():
     bot.CARTS.clear()
     bot._CART_TOUCHED.clear()
     bot._SAVED_SHIPPING.clear()
+    bot._CHECKOUT_STAGE.clear()
     if os.path.exists(simulate.config.CARTS_FILE):
         os.remove(simulate.config.CARTS_FILE)
 
@@ -514,8 +515,8 @@ def test_price_rise_is_shown_before_the_buyer_commits():
     fill_cart(w, tees=2)
     w.products[0]["price_gbp"] = "20.00"
     start = Button(w, 101, "checkout:start")
-    state = run(bot.checkout_start(start.update, start.context))
-    assert state == bot.SHIPPING_NAME
+    run(bot.checkout_start(start.update, start.context))
+    assert bot.checkout_stage(101) == bot.STAGE_NAME
     assert "£18.00 → £20.00 each" in start.shown[-1] and "Total: £40.00" in start.shown[-1]
     checkout(w)  # they carry on: charged the price they were shown
     assert w.orders[0]["total_gbp"] == 40.0 and "£40.00" in w.messages_to(101)[-1]
@@ -649,7 +650,8 @@ def test_one_tap_places_the_order_with_the_details_already_given():
     assert "Alice Smith" in stopped and "1 High St, Leeds" in stopped and "£18.00 → £25.00" in stopped
 
     tap = Confirm(w, 101, "checkout:confirm")
-    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.ConversationHandler.END
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert bot.checkout_stage(101) is None
     assert tap.keyboard_removed and len(w.orders) == 1 and w.orders[0]["total_gbp"] == 25.0
     assert not any("What name" in m for m in w.messages_to(101))  # never asked again
     card = w.messages_to(ADMIN)[-1]
@@ -685,7 +687,8 @@ def test_confirm_with_no_details_on_record_asks_rather_than_shipping_to_nobody()
     ctx = type_details_then_price_changes(w)
     ctx.user_data.clear()  # what a restart does to in-memory details
     tap = Confirm(w, 101, "checkout:confirm")
-    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.SHIPPING_NAME
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert bot.checkout_stage(101) == bot.STAGE_NAME
     assert w.orders == [] and "What name" in w.messages_to(101)[-1]
 
 
@@ -723,7 +726,8 @@ def test_details_survive_a_restart_and_one_tap_still_places_the_order():
     assert restart_everything(w) == 1
 
     tap = Confirm(w, 101, "checkout:confirm")
-    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.ConversationHandler.END
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert bot.checkout_stage(101) is None
     assert len(w.orders) == 1 and w.orders[0]["total_gbp"] == 25.0
     assert not any("What name" in m for m in w.messages_to(101))
     import crypto_utils
@@ -774,7 +778,8 @@ def test_details_saved_under_a_different_key_are_asked_for_again(monkeypatch):
     import crypto_utils
     monkeypatch.setattr(crypto_utils, "_fernet", Fernet(Fernet.generate_key()))  # key was rotated
     tap = Confirm(w, 101, "checkout:confirm")
-    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.SHIPPING_NAME
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert bot.checkout_stage(101) == bot.STAGE_NAME
     assert w.orders == [] and "What name" in w.messages_to(101)[-1]
 
 
@@ -794,3 +799,271 @@ def test_normal_checkout_leaves_nothing_behind():
     run(bot.checkout_address(w.message(101, "alice", "1 High St"), ctx))
     assert len(w.orders) == 1 and bot._SAVED_SHIPPING == {} and ctx.user_data.get("shipping_address") is None
     assert open(simulate.config.CARTS_FILE).read() == "{}"
+
+
+# ---------------------------------------------------------------------------
+# a half-finished checkout resumes after a restart
+# ---------------------------------------------------------------------------
+
+def says(w, user_id, text):
+    """Buyer types a message. Routed the way the live bot routes it: to the
+    checkout if they have an unanswered checkout question, else to the relay."""
+    update, ctx = w.message(user_id, "alice", text), w.context(user_id)
+    update.message.from_user = update.effective_user
+    if bot.IN_CHECKOUT.filter(update.message):
+        run(bot.checkout_text(update, ctx))
+    else:
+        run(bot.relay_message(update, ctx))
+
+
+def tap_checkout(w, user_id=101):
+    start = Button(w, user_id, "checkout:start")
+    run(bot.checkout_start(start.update, start.context))
+    return start
+
+
+def test_restart_before_the_name_is_typed():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)                      # "What name should we ship to?"
+    restart_everything(w)
+    says(w, 101, "Alice Smith")
+    assert "full shipping address" in w.messages_to(101)[-1]
+    says(w, 101, "1 High St, Leeds")
+    assert len(w.orders) == 1 and "Alice Smith, 1 High St, Leeds" in w.messages_to(ADMIN)[-1]
+    assert not any("Message from" in m or "✉" in m for m in w.messages_to(ADMIN))
+
+
+def test_restart_between_name_and_address_does_not_ask_for_the_name_again():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")          # "And what's the full shipping address?"
+    restart_everything(w)
+    assert bot.checkout_stage(101) == bot.STAGE_ADDRESS
+    says(w, 101, "1 High St, Leeds LS1 1AA")
+    assert len(w.orders) == 1
+    import crypto_utils
+    assert crypto_utils.decrypt(w.orders[0]["shipping_name"]) == "Alice Smith"
+    assert crypto_utils.decrypt(w.orders[0]["shipping_address"]) == "1 High St, Leeds LS1 1AA"
+    assert sum("What name" in m for m in w.messages_to(101)) == 0
+
+
+def test_address_typed_after_a_restart_is_not_forwarded_as_a_customer_message():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")
+    restart_everything(w)
+    says(w, 101, "1 High St, Leeds")
+    assert not any("Reply to this message" in m for m in w.messages_to(ADMIN))
+    assert not any("passed on" in m for m in w.messages_to(101))
+
+
+def test_half_given_name_is_encrypted_on_disk_and_gone_after_the_order():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")
+    raw = open(simulate.config.CARTS_FILE).read()
+    assert '"checkout"' in raw and "Alice" not in raw and "Smith" not in raw
+    says(w, 101, "1 High St")
+    assert open(simulate.config.CARTS_FILE).read() == "{}" and bot._CHECKOUT_STAGE == {}
+
+
+def test_ordinary_messages_still_reach_the_admin_when_not_checking_out():
+    w = fresh_world()
+    fill_cart(w)
+    says(w, 101, "Do you ship to Ireland?")
+    assert "Ireland" in w.messages_to(ADMIN)[-1] and w.orders == []
+
+
+def test_unanswered_question_lapses_so_a_later_message_is_not_taken_as_a_name():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")
+    bot._CHECKOUT_STAGE[101]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
+    bot.save_carts()
+    restart_everything(w)
+    says(w, 101, "Is my parcel on its way?")
+    assert w.orders == [] and "parcel" in w.messages_to(ADMIN)[-1]
+    assert bot._SAVED_SHIPPING == {}             # the lone name is dropped too
+    assert bot.CARTS[101]                        # but the cart is kept
+
+
+def test_cancel_mid_checkout_forgets_progress_and_survives_restart_as_cancelled():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")
+    run(bot.checkout_cancel(w.message(101, "alice", "/cancel"), w.context(101)))
+    restart_everything(w)
+    assert bot.checkout_stage(101) is None and bot._SAVED_SHIPPING == {} and bot.CARTS[101]
+    says(w, 101, "1 High St")                    # now just a message to the shop
+    assert w.orders == []
+
+
+def test_leaving_checkout_to_type_a_weight_does_not_file_the_number_as_a_name():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    manual = Button(w, 101, "wmanual:tea")
+    manual.update.callback_query.message = SimpleNamespace(photo=None)
+    run(bot.weight_manual_start(manual.update, manual.context))
+    assert bot.checkout_stage(101) is None
+
+
+def test_name_unreadable_after_key_change_asks_both_questions_again(monkeypatch):
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")
+    restart_everything(w)
+    from cryptography.fernet import Fernet
+    import crypto_utils
+    monkeypatch.setattr(crypto_utils, "_fernet", Fernet(Fernet.generate_key()))
+    says(w, 101, "1 High St")
+    assert w.orders == [] and "What name" in w.messages_to(101)[-1]
+    says(w, 101, "Alice Smith")
+    says(w, 101, "1 High St")
+    assert len(w.orders) == 1 and "Alice Smith, 1 High St" in w.messages_to(ADMIN)[-1]
+
+
+def test_two_buyers_mid_checkout_resume_independently():
+    w = fresh_world()
+    clean_carts()
+    for user in (101, 202):
+        tap = Tap(w, user, "add:tee")
+        run(bot.add_to_cart(tap.update, tap.context))
+        tap_checkout(w, user)
+    says(w, 202, "Bob Jones")
+    restart_everything(w)
+    assert (bot.checkout_stage(101), bot.checkout_stage(202)) == (bot.STAGE_NAME, bot.STAGE_ADDRESS)
+    says(w, 202, "2 Low Rd")
+    says(w, 101, "Alice Smith")
+    says(w, 101, "1 High St")
+    assert [(o["telegram_user_id"]) for o in w.orders] == [202, 101]
+    cards = [m for m in w.messages_to(ADMIN) if "Ship to" in m]
+    assert "Bob Jones, 2 Low Rd" in cards[0] and "Alice Smith, 1 High St" in cards[1]
+
+
+# ---------------------------------------------------------------------------
+# the same, through the real dispatcher: real handlers, real filters, real order
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+
+from telegram import Update  # noqa: E402
+from telegram.ext import Application  # noqa: E402
+from telegram.request import BaseRequest  # noqa: E402
+
+
+class FakeTelegram(BaseRequest):
+    """Answers the Bot API locally and records what the bot sent."""
+
+    def __init__(self):
+        self.sent = []  # (chat_id, text)
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    @property
+    def read_timeout(self):
+        return 1
+
+    async def do_request(self, url, method, request_data=None, *args, **kwargs):
+        name = url.rsplit("/", 1)[1]
+        params = request_data.parameters if request_data else {}
+        if name == "getMe":
+            result = {"id": 999, "is_bot": True, "first_name": "Shop", "username": "shopbot"}
+        elif name in ("sendMessage", "editMessageText"):
+            self.sent.append((int(params.get("chat_id", 0)), params.get("text", "")))
+            result = {"message_id": len(self.sent), "date": 0, "text": params.get("text", ""),
+                      "chat": {"id": int(params.get("chat_id", 0)), "type": "private"}}
+        else:
+            result = True
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+class LiveBot:
+    """bot.main() exactly as in production, minus the network."""
+
+    def __init__(self, monkeypatch):
+        captured = {}
+        monkeypatch.setattr(Application, "run_polling", lambda app, **kw: captured.update(app=app))
+        bot.main()  # registers every handler, loads saved carts, as on a real start
+        self.app = captured["app"]
+        self.telegram = FakeTelegram()
+        self.app.bot._request = (self.telegram, self.telegram)
+        self.loop = asyncio.new_event_loop()
+        self.loop.run_until_complete(self.app.initialize())
+        self.n = 0
+
+    def _feed(self, payload):
+        self.n += 1
+        update = Update.de_json({"update_id": self.n, **payload}, self.app.bot)
+        self.loop.run_until_complete(self.app.process_update(update))
+
+    @staticmethod
+    def _who(user_id):
+        return {"id": user_id, "is_bot": False, "first_name": "Buyer", "username": f"u{user_id}"}
+
+    def text(self, user_id, text):
+        message = {"message_id": self.n + 1, "date": 0, "text": text, "from": self._who(user_id),
+                   "chat": {"id": user_id, "type": "private"}}
+        if text.startswith("/"):
+            message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+        self._feed({"message": message})
+
+    def tap(self, user_id, data):
+        self._feed({"callback_query": {
+            "id": str(self.n), "from": self._who(user_id), "chat_instance": "x", "data": data,
+            "message": {"message_id": 1, "date": 0, "text": "…", "chat": {"id": user_id, "type": "private"}},
+        }})
+
+    def to(self, chat_id):
+        return [text for cid, text in self.telegram.sent if cid == chat_id]
+
+    def stop(self):
+        self.loop.run_until_complete(self.app.shutdown())
+        self.loop.close()
+
+
+def test_live_dispatch_checkout_resumes_across_a_real_restart(monkeypatch):
+    w = fresh_world()   # fake Sheet and blockchain; Telegram is faked at the wire instead
+    clean_carts()
+
+    first = LiveBot(monkeypatch)
+    first.tap(101, "add:tee")
+    first.tap(101, "checkout:start")
+    assert "What name" in first.to(101)[-1]
+    first.text(101, "Alice Smith")
+    assert "full shipping address" in first.to(101)[-1]
+    first.stop()
+
+    second = LiveBot(monkeypatch)              # the process restarted
+    second.text(101, "1 High St, Leeds")       # buyer simply answers the question on their screen
+    assert len(w.orders) == 1 and "Send exactly" in second.to(101)[-1]
+    assert any("Alice Smith, 1 High St, Leeds" in m for m in second.to(ADMIN))
+    assert not any("Reply to this message" in m for m in second.to(ADMIN))
+
+    second.text(101, "When will it arrive?")   # checkout is over: this is a customer message
+    assert "When will it arrive?" in second.to(ADMIN)[-1] and len(w.orders) == 1
+    second.stop()
+
+
+def test_live_dispatch_cancel_means_checkout_inside_it_and_order_outside_it(monkeypatch):
+    w = fresh_world()
+    clean_carts()
+    live = LiveBot(monkeypatch)
+    live.tap(101, "add:tee")
+    live.tap(101, "checkout:start")
+    live.text(101, "/cancel")
+    assert "Checkout cancelled" in live.to(101)[-1] and bot.checkout_stage(101) is None
+    live.text(101, "/cancel")
+    assert "Usage: /cancel <order_id>" in live.to(101)[-1]
+    live.stop()

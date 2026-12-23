@@ -50,6 +50,55 @@ _CART_TOUCHED: dict[int, str] = {}  # user id -> ISO time of last change
 _SAVED_SHIPPING: dict[int, dict] = {}
 
 
+# Which checkout question each buyer has been asked and is yet to answer:
+# {user_id: {"stage": STAGE_NAME | STAGE_ADDRESS, "at": ISO time asked}}.
+_CHECKOUT_STAGE: dict[int, dict] = {}
+
+
+def set_checkout_stage(user_id: int, stage: str | None):
+    if stage is None:
+        _CHECKOUT_STAGE.pop(user_id, None)
+    else:
+        _CHECKOUT_STAGE[user_id] = {"stage": stage, "at": datetime.now(timezone.utc).isoformat()}
+    save_carts(user_id)
+
+
+def checkout_stage(user_id: int) -> str | None:
+    """
+    The question this buyer's next message answers, or None.
+
+    A question left unanswered for CHECKOUT_TIMEOUT_MINUTES lapses, so that
+    someone who wanders off and writes to the shop days later isn't taken to
+    be giving their shipping name.
+    """
+    entry = _CHECKOUT_STAGE.get(user_id)
+    if not entry:
+        return None
+    try:
+        asked = datetime.fromisoformat(entry["at"])
+    except (KeyError, TypeError, ValueError):
+        asked = None
+    fresh = asked and datetime.now(timezone.utc) - asked <= timedelta(
+        minutes=config.CHECKOUT_TIMEOUT_MINUTES
+    )
+    if not fresh or not CARTS.get(user_id):
+        _CHECKOUT_STAGE.pop(user_id, None)
+        if not (_SAVED_SHIPPING.get(user_id) or {}).get("address"):
+            _SAVED_SHIPPING.pop(user_id, None)  # a name on its own is no use later
+        return None
+    return entry["stage"]
+
+
+class _InCheckout(filters.MessageFilter):
+    """Passes messages from a buyer who has an unanswered checkout question."""
+
+    def filter(self, message):
+        return bool(message.from_user) and checkout_stage(message.from_user.id) is not None
+
+
+IN_CHECKOUT = _InCheckout()
+
+
 def remember_shipping(user_id: int, context, name: str, address: str):
     context.user_data["shipping_name"] = name
     context.user_data["shipping_address"] = address
@@ -78,8 +127,17 @@ def shipping_details(user_id: int, context):
     return name, address
 
 
+def pending_name(user_id: int, context):
+    """The name given at the first checkout question, if we still have it."""
+    name = context.user_data.get("shipping_name")
+    if not name:
+        name = crypto_utils.try_decrypt((_SAVED_SHIPPING.get(user_id) or {}).get("name"))
+    return name or None
+
+
 def forget_shipping(user_id: int, context):
-    """Drop a buyer's details everywhere. Call before save_carts()."""
+    """Drop a buyer's details and checkout progress. Call before save_carts()."""
+    _CHECKOUT_STAGE.pop(user_id, None)
     context.user_data.pop("shipping_name", None)
     context.user_data.pop("shipping_address", None)
     _SAVED_SHIPPING.pop(user_id, None)
@@ -94,8 +152,11 @@ def save_carts(user_id: int | None = None):
     for uid, items in CARTS.items():
         if not items:
             _SAVED_SHIPPING.pop(uid, None)  # no cart, nothing to ship: don't keep an address
+            _CHECKOUT_STAGE.pop(uid, None)
             continue
         data[str(uid)] = {"at": _CART_TOUCHED.get(uid, now), "items": items}
+        if uid in _CHECKOUT_STAGE:
+            data[str(uid)]["checkout"] = _CHECKOUT_STAGE[uid]
         if uid in _SAVED_SHIPPING:
             data[str(uid)]["ship"] = _SAVED_SHIPPING[uid]
     try:
@@ -113,6 +174,7 @@ def load_carts() -> int:
     CARTS.clear()
     _CART_TOUCHED.clear()
     _SAVED_SHIPPING.clear()
+    _CHECKOUT_STAGE.clear()
     try:
         with open(config.CARTS_FILE, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -145,10 +207,18 @@ def load_carts() -> int:
             ship = entry.get("ship")
             if isinstance(ship, dict) and isinstance(ship.get("name"), str) and isinstance(ship.get("address"), str):
                 _SAVED_SHIPPING[user_id] = {"name": ship["name"], "address": ship["address"]}
+            stage = entry.get("checkout")
+            if (
+                isinstance(stage, dict) and stage.get("stage") in (STAGE_NAME, STAGE_ADDRESS)
+                and isinstance(stage.get("at"), str)
+            ):
+                _CHECKOUT_STAGE[user_id] = {"stage": stage["stage"], "at": stage["at"]}
     return len(CARTS)
 
-# Conversation states for checkout
-SHIPPING_NAME, SHIPPING_ADDRESS = range(2)
+# Checkout questions. Where each buyer is in them is kept by this module (see
+# _CHECKOUT_STAGE) and saved with the cart, not held inside a
+# ConversationHandler, whose state is lost when the process restarts.
+STAGE_NAME, STAGE_ADDRESS = "name", "address"
 
 # Conversation state for manual weight entry
 WEIGHT_ENTRY = 100
@@ -609,6 +679,10 @@ async def weight_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     await query.answer()
     product_id = query.data.split(":", 1)[1]
+    # They've left checkout to pick a quantity; the number they type next is
+    # grams, not a shipping name.
+    if update.effective_user.id in _CHECKOUT_STAGE:
+        set_checkout_stage(update.effective_user.id, None)
     context.user_data["weight_product_id"] = product_id
     prompt = "How many grams would you like? Reply with a number, e.g. 150"
     if query.message.photo:
@@ -727,60 +801,82 @@ async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def checkout_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user_id = update.effective_user.id
     await query.answer()
     # Re-read the Sheet so the buyer agrees to today's prices before going further.
-    notes = reprice_cart(update.effective_user.id, fresh=True)
-    cart = _cart(update.effective_user.id)
+    notes = reprice_cart(user_id, fresh=True)
+    cart = _cart(user_id)
     if not cart:
         await query.edit_message_text(_changes_text(notes) + "Your cart is empty.")
-        return ConversationHandler.END
+        return
+    set_checkout_stage(user_id, STAGE_NAME)
     if notes:
         await query.edit_message_text(
             _changes_text(notes) + _cart_text(cart) + "\n\nIf that's OK, what name should we ship to? "
             "Or send /cancel to stop."
         )
-        return SHIPPING_NAME
+        return
     await query.edit_message_text("What name should we ship to?")
-    return SHIPPING_NAME
 
 
 async def checkout_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """'Place order at these prices': go ahead with the details already given."""
     query = update.callback_query
+    user_id = update.effective_user.id
     await query.answer()
     try:
         await query.edit_message_reply_markup(reply_markup=None)  # one tap, one order
     except Exception:  # noqa: BLE001
         pass
-    if not shipping_details(update.effective_user.id, context):
+    if not shipping_details(user_id, context):
         # No readable details (saved before encryption key changed), so ask again.
-        if not _cart(update.effective_user.id):
+        if not _cart(user_id):
             await query.message.reply_text("Your cart is empty.")
-            return ConversationHandler.END
+            return
+        set_checkout_stage(user_id, STAGE_NAME)
         await query.message.reply_text("What name should we ship to?")
-        return SHIPPING_NAME
+        return
+    set_checkout_stage(user_id, None)
     await finalize_order(update, context)
-    return ConversationHandler.END
+
+
+async def checkout_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A buyer's answer to whichever checkout question they were last asked."""
+    if checkout_stage(update.effective_user.id) == STAGE_ADDRESS:
+        await checkout_address(update, context)
+    else:
+        await checkout_name(update, context)
 
 
 async def checkout_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["shipping_name"] = update.message.text.strip()
+    user_id = update.effective_user.id
+    # Saved (encrypted) at once, with the stage, so a restart before the
+    # address arrives picks up exactly here.
+    remember_shipping(user_id, context, update.message.text.strip(), "")
+    set_checkout_stage(user_id, STAGE_ADDRESS)
     await update.message.reply_text("And what's the full shipping address?")
-    return SHIPPING_ADDRESS
 
 
 async def checkout_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    remember_shipping(
-        update.effective_user.id, context,
-        context.user_data.get("shipping_name", ""), update.message.text.strip(),
-    )
+    user_id = update.effective_user.id
+    name = pending_name(user_id, context)
+    if not name:
+        # The name can't be read back (encryption key changed). Don't treat
+        # this message as a name: ask both questions again, plainly.
+        set_checkout_stage(user_id, STAGE_NAME)
+        await update.message.reply_text(
+            "Sorry, we need to take your details again. What name should we ship to?"
+        )
+        return
+    remember_shipping(user_id, context, name, update.message.text.strip())
+    set_checkout_stage(user_id, None)
     await finalize_order(update, context)
-    return ConversationHandler.END
 
 
 async def checkout_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    forget_shipping(update.effective_user.id, context)
+    save_carts(update.effective_user.id)
     await update.message.reply_text("Checkout cancelled. Your cart is still saved.")
-    return ConversationHandler.END
 
 
 async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1255,18 +1351,6 @@ def main():
             Application.builder().token(config.TELEGRAM_BOT_TOKEN).post_init(on_startup).build()
         )
 
-        checkout_conv = ConversationHandler(
-            entry_points=[
-                CallbackQueryHandler(checkout_start, pattern="^checkout:start$"),
-                CallbackQueryHandler(checkout_confirm, pattern="^checkout:confirm$"),
-            ],
-            states={
-                SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
-                SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],
-            },
-            fallbacks=[CommandHandler("cancel", checkout_cancel)],
-        )
-
         weight_conv = ConversationHandler(
             entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
             states={
@@ -1275,9 +1359,15 @@ def main():
             fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
         )
 
-        # Conversations go first so /cancel inside checkout cancels the checkout
-        # rather than being taken as "/cancel <order_id>".
-        app.add_handler(checkout_conv)
+        # Checkout and weight entry go first, so /cancel inside them cancels
+        # them rather than being taken as "/cancel <order_id>", and typed
+        # answers reach them before the customer-message relay.
+        app.add_handler(CallbackQueryHandler(checkout_start, pattern="^checkout:start$"))
+        app.add_handler(CallbackQueryHandler(checkout_confirm, pattern="^checkout:confirm$"))
+        app.add_handler(CommandHandler("cancel", checkout_cancel, filters=IN_CHECKOUT))
+        app.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND & IN_CHECKOUT, checkout_text)
+        )
         app.add_handler(weight_conv)
         app.add_handler(CommandHandler("start", start))
         app.add_handler(CommandHandler("about", about_command))
