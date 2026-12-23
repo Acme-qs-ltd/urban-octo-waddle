@@ -1,8 +1,10 @@
 import logging
 import os
+import re
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, time as dtime, timezone
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict
@@ -16,6 +18,7 @@ from telegram.ext import (
     filters,
 )
 
+import automation
 import bitcoin_payment
 import config
 import crypto_utils
@@ -529,9 +532,21 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     cart = _cart(user.id)
     total_gbp = round(_cart_total(cart), 2)
-    order_id = uuid.uuid4().hex[:10]
+    # The letter prefix stops Sheets / gspread reading an all-digit id as a number.
+    order_id = "ord" + uuid.uuid4().hex[:8]
 
-    btc_amount, total_sats, rate = bitcoin_payment.gbp_to_btc_amount(total_gbp, order_id)
+    try:
+        taken = {automation.order_sats(o) for o in sheets.get_pending_orders()}
+        btc_amount, total_sats, rate = bitcoin_payment.gbp_to_btc_amount(
+            total_gbp, order_id, taken_sats=taken
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not price order for user %s", user.id)
+        await update.message.reply_text(
+            "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
+            "is still saved. Please open /cart and try checkout again in a minute."
+        )
+        return
     created_at = datetime.now(timezone.utc).isoformat()
 
     items_summary = "; ".join(f"{i['name']} x{i['qty']}" for i in cart)
@@ -554,7 +569,15 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "created_at": created_at,
         "paid_at": "",
     }
-    sheets.append_order(order)
+    try:
+        sheets.append_order(order)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not record order %s", order_id)
+        await update.message.reply_text(
+            "Sorry, we couldn't record your order just now, so please don't send any payment. "
+            "Your cart is still saved. Open /cart and try checkout again in a minute."
+        )
+        return
 
     # clear cart now that the order is placed
     CARTS[user.id] = []
@@ -564,7 +587,9 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ Order *{order_id}* placed — total £{total_gbp:.2f}\n\n"
         f"Send exactly *{btc_amount:.8f} BTC* to:\n`{config.BTC_RECEIVE_ADDRESS}`\n\n"
         f"[Tap to open in your wallet]({uri})\n\n"
-        f"We'll confirm and message you here once your payment lands on-chain."
+        f"The amount must match exactly, that's how we recognise your payment. "
+        f"You'll get a message here as soon as it's confirmed, no need to send proof.\n\n"
+        f"This order is held for {config.ORDER_EXPIRY_HOURS:g} hours."
     )
     await update.message.reply_text(buyer_text, parse_mode="Markdown")
 
@@ -580,10 +605,18 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Total: £{total_gbp:.2f} → *{btc_amount:.8f} BTC* ({total_sats} sats, rate £{rate:,.2f})\n"
         f"Ship to: {shipping_name}, {shipping_address}\n\n"
         f"[Check address on explorer]({explorer_url})\n\n"
-        f"Once you see the matching amount confirmed, run:\n`/confirm {order_id}`\n\n"
-        f"(Shipping info is stored encrypted — retrieve it later with `/shipto {order_id}`)"
+        f"Nothing to do: payment is detected automatically and you'll get a ship card when it confirms. "
+        f"(Manual override: `/confirm {order_id}`)"
     )
-    await context.bot.send_message(chat_id=config.ADMIN_CHAT_ID, text=admin_text, parse_mode="Markdown")
+    try:
+        await context.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID, text=admin_text, parse_mode="Markdown"
+        )
+    except Exception as exc:  # noqa: BLE001
+        # e.g. Markdown tripping on an underscore in an address. The order is
+        # already recorded, so fall back to plain text rather than failing.
+        logger.warning("Admin order notice failed as Markdown (%s); resending plain", exc)
+        await context.bot.send_message(chat_id=config.ADMIN_CHAT_ID, text=admin_text)
 
 
 # ---------------------------------------------------------------------------
@@ -607,9 +640,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID):
         text += (
             "\n\nAdmin only:\n"
-            "/confirm <order_id> — mark an order paid and notify the buyer\n"
-            "/pending — list all orders still awaiting payment\n"
-            "/shipto <order_id> — decrypt and show shipping details for an order"
+            "Payments are detected automatically. You only need:\n"
+            "/today — briefing: what to ship, what's pending, low stock\n"
+            "/shipped <order_id> [tracking] — mark shipped and tell the buyer\n\n"
+            "Rarely needed:\n"
+            "/pending — orders still awaiting payment\n"
+            "/confirm <order_id> — manually mark an order paid\n"
+            "/shipto <order_id> — show shipping details for an order\n\n"
+            "To answer a customer, reply to their forwarded message."
         )
     await update.message.reply_text(text)
 
@@ -724,7 +762,9 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paid_at = datetime.now(timezone.utc).isoformat()
     sheets.update_order_status(order_id, "paid", paid_at=paid_at)
 
-    await update.message.reply_text(f"Order {order_id} marked paid ✅")
+    await update.message.reply_text(
+        f"Order {order_id} marked paid ✅", reply_markup=automation.ship_keyboard(order_id)
+    )
 
     try:
         await context.bot.send_message(
@@ -737,6 +777,125 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not notify buyer for order %s: %s", order_id, exc)
+
+
+# ---------------------------------------------------------------------------
+# admin: fulfilment
+# ---------------------------------------------------------------------------
+
+def _is_admin(update: Update) -> bool:
+    return str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID)
+
+
+async def _mark_shipped(context, order_id: str, tracking: str = "") -> str:
+    """Returns a one-line result for the admin."""
+    order = sheets.get_order(order_id)
+    if not order:
+        return f"No order found with id {order_id}."
+    if order.get("status") == "shipped":
+        return f"Order {order_id} was already marked shipped."
+    if order.get("status") != "paid":
+        return f"Order {order_id} is '{order.get('status')}', not paid, so it wasn't marked shipped."
+    sheets.update_order_status(order_id, "shipped")
+    text = f"📦 Order {order_id} is on its way!"
+    if tracking:
+        text += f"\nTracking: {tracking}"
+    try:
+        await context.bot.send_message(chat_id=int(order["telegram_user_id"]), text=text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not notify buyer for order %s: %s", order_id, exc)
+        return f"Order {order_id} marked shipped, but the buyer couldn't be messaged."
+    return f"Order {order_id} marked shipped, buyer notified ✅"
+
+
+async def shipped_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /shipped <order_id> [tracking number]")
+        return
+    result = await _mark_shipped(context, context.args[0], " ".join(context.args[1:]))
+    await update.message.reply_text(result)
+
+
+async def ship_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _is_admin(update):
+        await query.answer()
+        return
+    order_id = query.data.split(":", 1)[1]
+    result = await _mark_shipped(context, order_id)
+    await query.answer(result, show_alert=False)
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(result)
+
+
+async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    await automation.send_digest(context)
+
+
+# ---------------------------------------------------------------------------
+# customer messages: relayed to the admin, answered by replying
+# ---------------------------------------------------------------------------
+
+_RELAY_TAG = re.compile(r"\[id (\d+)\]")
+
+
+async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    if not message or not message.text:
+        return
+
+    if _is_admin(update):
+        # Admin replying to a forwarded customer message sends the answer back.
+        original = message.reply_to_message
+        match = _RELAY_TAG.search(original.text or "") if original else None
+        if not match:
+            return
+        try:
+            await context.bot.send_message(chat_id=int(match.group(1)), text=message.text)
+            await message.reply_text("Sent ✅")
+        except Exception as exc:  # noqa: BLE001
+            await message.reply_text(f"Couldn't deliver that: {exc}")
+        return
+
+    user = update.effective_user
+    who = f"@{user.username}" if user.username else (user.full_name or "customer")
+    await context.bot.send_message(
+        chat_id=config.ADMIN_CHAT_ID,
+        text=f"✉️ {who} [id {user.id}]:\n\n{message.text}\n\n(Reply to this message to answer.)",
+    )
+    await message.reply_text("Thanks, your message has been passed on. We'll reply here.")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Unhandled error", exc_info=context.error)
+    # Tell the admin, at most once every 10 minutes, so a broken Sheet or a dead
+    # API doesn't go unnoticed and doesn't flood the chat either.
+    now = datetime.now(timezone.utc)
+    last = context.bot_data.get("last_error_alert")
+    if last and (now - last).total_seconds() < 600:
+        return
+    context.bot_data["last_error_alert"] = now
+    try:
+        await context.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID,
+            text=f"🛠 Bot hit an error: {type(context.error).__name__}: {str(context.error)[:300]}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def on_startup(app: Application):
+    try:
+        await app.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID,
+            text="✅ Shop bot is online. Payments are watched automatically. /today for the briefing.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not send startup message to admin: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -763,7 +922,9 @@ def main():
         raise SystemExit(1)
 
     try:
-        app = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
+        app = (
+            Application.builder().token(config.TELEGRAM_BOT_TOKEN).post_init(on_startup).build()
+        )
 
         checkout_conv = ConversationHandler(
             entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
@@ -782,6 +943,10 @@ def main():
             fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
         )
 
+        # Conversations go first so /cancel inside checkout cancels the checkout
+        # rather than being taken as "/cancel <order_id>".
+        app.add_handler(checkout_conv)
+        app.add_handler(weight_conv)
         app.add_handler(CommandHandler("start", start))
         app.add_handler(CommandHandler("about", about_command))
         app.add_handler(CommandHandler("help", help_command))
@@ -791,8 +956,9 @@ def main():
         app.add_handler(CommandHandler("pending", pending_command))
         app.add_handler(CommandHandler("shipto", shipto_command))
         app.add_handler(CommandHandler("confirm", confirm))
-        app.add_handler(checkout_conv)
-        app.add_handler(weight_conv)
+        app.add_handler(CommandHandler("shipped", shipped_command))
+        app.add_handler(CommandHandler("today", today_command))
+        app.add_handler(CallbackQueryHandler(ship_button, pattern="^ship:"))
         app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
         app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
         app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
@@ -807,6 +973,21 @@ def main():
         app.add_handler(CallbackQueryHandler(hub_contact, pattern="^hub:contact$"))
         app.add_handler(CallbackQueryHandler(hub_about, pattern="^hub:about$"))
         app.add_handler(CallbackQueryHandler(hub_home, pattern="^hub:home$"))
+        # Anything else typed at the bot is a customer message (or the admin's reply to one).
+        app.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, relay_message)
+        )
+        app.add_error_handler(on_error)
+
+        app.job_queue.run_repeating(
+            automation.check_payments, interval=config.PAYMENT_POLL_SECONDS, first=10,
+            name="payments", job_kwargs={"max_instances": 1, "coalesce": True},
+        )
+        app.job_queue.run_daily(
+            automation.send_digest,
+            time=dtime(hour=config.DIGEST_HOUR, tzinfo=ZoneInfo(config.TIMEZONE)),
+            name="digest",
+        )
 
         logger.info("Bot starting (polling)...")
         # bootstrap_retries=-1 makes the initial connection retry indefinitely
