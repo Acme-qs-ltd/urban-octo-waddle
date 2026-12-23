@@ -52,3 +52,14 @@ def decrypt(ciphertext: str) -> str:
         return _get_fernet().decrypt(ciphertext.encode()).decode()
     except (InvalidToken, ValueError):
         return "[unable to decrypt — wrong key or unencrypted legacy value]"
+
+
+def try_decrypt(ciphertext):
+    """Like decrypt(), but returns None when the value can't be read, for
+    callers that must never act on a placeholder (e.g. ship to it)."""
+    if not ciphertext:
+        return None
+    try:
+        return _get_fernet().decrypt(str(ciphertext).encode()).decode()
+    except (InvalidToken, ValueError):
+        return None

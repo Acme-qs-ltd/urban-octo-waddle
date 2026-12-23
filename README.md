@@ -46,7 +46,11 @@ The Sheet is the price list. A cart is re-priced from it whenever the buyer
 opens the cart and again at checkout, and the buyer is shown any change
 (`Logo Tee: £18.00 → £20.00`) before an order is placed. If a price moves
 while they are typing their address, no order is placed until they have seen
-the new total; their name and address are kept, so going ahead is one tap. Items you delete from the Sheet, or leave without a price, are
+the new total; their name and address are kept, so going ahead is one tap.
+
+Those details are saved with the cart, encrypted with `SHEET_ENCRYPTION_KEY`
+like the Sheet, so they also survive a restart. They are deleted as soon as
+the order is placed or the cart is cleared, and expire with an abandoned cart. Items you delete from the Sheet, or leave without a price, are
 removed from carts with a note to the buyer.
 
 ## Admin commands

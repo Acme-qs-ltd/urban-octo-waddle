@@ -398,6 +398,7 @@ def restart():
 def clean_carts():
     bot.CARTS.clear()
     bot._CART_TOUCHED.clear()
+    bot._SAVED_SHIPPING.clear()
     if os.path.exists(simulate.config.CARTS_FILE):
         os.remove(simulate.config.CARTS_FILE)
 
@@ -679,7 +680,7 @@ def test_price_moving_again_before_the_tap_stops_again_and_still_keeps_details()
     assert w.orders[0]["total_gbp"] == 30.0
 
 
-def test_confirm_after_a_restart_asks_for_details_rather_than_shipping_to_nobody():
+def test_confirm_with_no_details_on_record_asks_rather_than_shipping_to_nobody():
     w = fresh_world()
     ctx = type_details_then_price_changes(w)
     ctx.user_data.clear()  # what a restart does to in-memory details
@@ -694,3 +695,102 @@ def test_details_are_not_carried_over_to_a_later_order_or_a_cleared_cart():
     clear = Button(w, 101, "cart:clear")
     run(bot.clear_cart(clear.update, clear.context))
     assert "shipping_name" not in ctx.user_data and "shipping_address" not in ctx.user_data
+
+
+# ---------------------------------------------------------------------------
+# name and address survive a restart
+# ---------------------------------------------------------------------------
+
+def give_details_then_price_changes(w, name="Alice Smith", address="1 High St, Leeds LS1 1AA"):
+    """The real handlers: buyer types name, then address; the price moves first."""
+    fill_cart(w)
+    ctx = w.context(101)
+    run(bot.checkout_name(w.message(101, "alice", name), ctx))
+    w.products[0]["price_gbp"] = "25.00"
+    run(bot.checkout_address(w.message(101, "alice", address), ctx))
+    assert w.orders == [] and "No order has been placed" in w.messages_to(101)[-1]
+
+
+def restart_everything(w):
+    """A process restart: carts come back from disk, in-memory user data does not."""
+    w.user_data.clear()
+    return restart()
+
+
+def test_details_survive_a_restart_and_one_tap_still_places_the_order():
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    assert restart_everything(w) == 1
+
+    tap = Confirm(w, 101, "checkout:confirm")
+    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.ConversationHandler.END
+    assert len(w.orders) == 1 and w.orders[0]["total_gbp"] == 25.0
+    assert not any("What name" in m for m in w.messages_to(101))
+    import crypto_utils
+    assert crypto_utils.decrypt(w.orders[0]["shipping_name"]) == "Alice Smith"
+    assert crypto_utils.decrypt(w.orders[0]["shipping_address"]) == "1 High St, Leeds LS1 1AA"
+    assert "Alice Smith, 1 High St, Leeds LS1 1AA" in w.messages_to(ADMIN)[-1]
+
+
+def test_address_is_never_written_to_disk_in_the_clear():
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    raw = open(simulate.config.CARTS_FILE).read()
+    assert "ship" in raw
+    for secret in ("Alice", "Smith", "High St", "Leeds", "LS1"):
+        assert secret not in raw
+
+
+def test_saved_details_are_wiped_from_disk_once_the_order_is_placed():
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    tap = Confirm(w, 101, "checkout:confirm")
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert len(w.orders) == 1 and bot._SAVED_SHIPPING == {}
+    assert open(simulate.config.CARTS_FILE).read() == "{}"
+    assert restart_everything(w) == 0
+
+
+def test_saved_details_are_wiped_when_the_cart_is_cleared_or_emptied():
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    clear = Button(w, 101, "cart:clear")
+    run(bot.clear_cart(clear.update, clear.context))
+    assert bot._SAVED_SHIPPING == {} and "ship" not in open(simulate.config.CARTS_FILE).read()
+
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    del w.products[0]                      # product withdrawn: cart empties itself
+    bot.reprice_cart(101)
+    assert bot.CARTS[101] == [] and bot._SAVED_SHIPPING == {}
+    assert "ship" not in open(simulate.config.CARTS_FILE).read()
+
+
+def test_details_saved_under_a_different_key_are_asked_for_again(monkeypatch):
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    restart_everything(w)
+    from cryptography.fernet import Fernet
+    import crypto_utils
+    monkeypatch.setattr(crypto_utils, "_fernet", Fernet(Fernet.generate_key()))  # key was rotated
+    tap = Confirm(w, 101, "checkout:confirm")
+    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.SHIPPING_NAME
+    assert w.orders == [] and "What name" in w.messages_to(101)[-1]
+
+
+def test_abandoned_details_expire_with_the_cart():
+    w = fresh_world()
+    give_details_then_price_changes(w)
+    bot._CART_TOUCHED[101] = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    bot.save_carts()
+    assert restart_everything(w) == 0 and bot._SAVED_SHIPPING == {}
+
+
+def test_normal_checkout_leaves_nothing_behind():
+    w = fresh_world()
+    fill_cart(w)
+    ctx = w.context(101)
+    run(bot.checkout_name(w.message(101, "alice", "Alice Smith"), ctx))
+    run(bot.checkout_address(w.message(101, "alice", "1 High St"), ctx))
+    assert len(w.orders) == 1 and bot._SAVED_SHIPPING == {} and ctx.user_data.get("shipping_address") is None
+    assert open(simulate.config.CARTS_FILE).read() == "{}"

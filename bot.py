@@ -44,6 +44,45 @@ ABOUT_TEXT = (
 # or redeploy doesn't empty anyone's basket.
 CARTS: dict[int, list[dict]] = {}
 _CART_TOUCHED: dict[int, str] = {}  # user id -> ISO time of last change
+# Name and address a buyer has given for the cart they are checking out, saved
+# with the cart so a restart doesn't make them type it again. Held ENCRYPTED,
+# with the same key as the Sheet: {user_id: {"name": token, "address": token}}.
+_SAVED_SHIPPING: dict[int, dict] = {}
+
+
+def remember_shipping(user_id: int, context, name: str, address: str):
+    context.user_data["shipping_name"] = name
+    context.user_data["shipping_address"] = address
+    _SAVED_SHIPPING[user_id] = {
+        "name": crypto_utils.encrypt(name), "address": crypto_utils.encrypt(address)
+    }
+    save_carts(user_id)
+
+
+def shipping_details(user_id: int, context):
+    """(name, address) for the buyer's current checkout, or None if not known."""
+    name = context.user_data.get("shipping_name")
+    address = context.user_data.get("shipping_address")
+    if name and address:
+        return name, address
+    saved = _SAVED_SHIPPING.get(user_id)
+    if not saved:
+        return None
+    name = crypto_utils.try_decrypt(saved.get("name"))
+    address = crypto_utils.try_decrypt(saved.get("address"))
+    if not name or not address:
+        # Unreadable (the encryption key changed). Ask again rather than guess.
+        _SAVED_SHIPPING.pop(user_id, None)
+        return None
+    context.user_data["shipping_name"], context.user_data["shipping_address"] = name, address
+    return name, address
+
+
+def forget_shipping(user_id: int, context):
+    """Drop a buyer's details everywhere. Call before save_carts()."""
+    context.user_data.pop("shipping_name", None)
+    context.user_data.pop("shipping_address", None)
+    _SAVED_SHIPPING.pop(user_id, None)
 
 
 def save_carts(user_id: int | None = None):
@@ -51,11 +90,14 @@ def save_carts(user_id: int | None = None):
     now = datetime.now(timezone.utc).isoformat()
     if user_id is not None:
         _CART_TOUCHED[user_id] = now
-    data = {
-        str(uid): {"at": _CART_TOUCHED.get(uid, now), "items": items}
-        for uid, items in CARTS.items()
-        if items
-    }
+    data = {}
+    for uid, items in CARTS.items():
+        if not items:
+            _SAVED_SHIPPING.pop(uid, None)  # no cart, nothing to ship: don't keep an address
+            continue
+        data[str(uid)] = {"at": _CART_TOUCHED.get(uid, now), "items": items}
+        if uid in _SAVED_SHIPPING:
+            data[str(uid)]["ship"] = _SAVED_SHIPPING[uid]
     try:
         tmp = f"{config.CARTS_FILE}.tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
@@ -70,6 +112,7 @@ def load_carts() -> int:
     """Restore carts saved by a previous run. Returns how many were restored."""
     CARTS.clear()
     _CART_TOUCHED.clear()
+    _SAVED_SHIPPING.clear()
     try:
         with open(config.CARTS_FILE, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -99,6 +142,9 @@ def load_carts() -> int:
         if items and touched >= cutoff:
             CARTS[user_id] = items
             _CART_TOUCHED[user_id] = entry["at"]
+            ship = entry.get("ship")
+            if isinstance(ship, dict) and isinstance(ship.get("name"), str) and isinstance(ship.get("address"), str):
+                _SAVED_SHIPPING[user_id] = {"name": ship["name"], "address": ship["address"]}
     return len(CARTS)
 
 # Conversation states for checkout
@@ -673,9 +719,8 @@ async def view_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     CARTS[update.effective_user.id] = []
+    forget_shipping(update.effective_user.id, context)
     save_carts(update.effective_user.id)
-    context.user_data.pop("shipping_name", None)
-    context.user_data.pop("shipping_address", None)
     await query.answer("Cart cleared.")
     await view_cart(update, context)
 
@@ -707,8 +752,8 @@ async def checkout_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(reply_markup=None)  # one tap, one order
     except Exception:  # noqa: BLE001
         pass
-    if not (context.user_data.get("shipping_name") and context.user_data.get("shipping_address")):
-        # The details are gone (the bot restarted in between), so ask again.
+    if not shipping_details(update.effective_user.id, context):
+        # No readable details (saved before encryption key changed), so ask again.
         if not _cart(update.effective_user.id):
             await query.message.reply_text("Your cart is empty.")
             return ConversationHandler.END
@@ -725,7 +770,10 @@ async def checkout_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def checkout_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["shipping_address"] = update.message.text.strip()
+    remember_shipping(
+        update.effective_user.id, context,
+        context.user_data.get("shipping_name", ""), update.message.text.strip(),
+    )
     await finalize_order(update, context)
     return ConversationHandler.END
 
@@ -757,8 +805,7 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(
             _changes_text(notes) + _cart_text(cart)
             + "\n\nNo order has been placed yet.\n\n"
-            f"Shipping to:\n{context.user_data.get('shipping_name', '')}\n"
-            f"{context.user_data.get('shipping_address', '')}",
+            "Shipping to:\n" + "\n".join(shipping_details(user.id, context) or ("", "")),
             reply_markup=InlineKeyboardMarkup(
                 [
                     [InlineKeyboardButton("✅ Place order at these prices", callback_data="checkout:confirm")],
@@ -808,8 +855,7 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    shipping_name = context.user_data.get("shipping_name", "")
-    shipping_address = context.user_data.get("shipping_address", "")
+    shipping_name, shipping_address = shipping_details(user.id, context) or ("", "")
 
     order = {
         "order_id": order_id,
@@ -844,9 +890,8 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # clear cart now that the order is placed, and forget the address: it is in
     # the Sheet (encrypted) and must not be reused for a later order unasked.
     CARTS[user.id] = []
+    forget_shipping(user.id, context)
     save_carts(user.id)
-    context.user_data.pop("shipping_name", None)
-    context.user_data.pop("shipping_address", None)
 
     uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
     buyer_text = (
