@@ -76,7 +76,10 @@ removed from carts with a note to the buyer.
    - `Orders`: `order_id, telegram_user_id, telegram_username, items, total_gbp, btc_amount, btc_address, status, shipping_name, shipping_address, created_at, paid_at, stock_items`
 2. Share the Sheet (Editor) with the service account's email.
 3. Copy `.env.example` to `.env` and fill it in.
-4. `pip install -r requirements.txt` then `python bot.py`.
+4. `pip install -r requirements.txt`
+5. `python preflight.py` checks every setting against Telegram, Google and the
+   blockchain, changes nothing, and tells you what to fix.
+6. `python bot.py`
 
 The bot messages you "Shop bot is online" when it starts.
 
