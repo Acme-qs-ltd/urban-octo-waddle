@@ -14,7 +14,6 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
-    ConversationHandler,
     MessageHandler,
     filters,
 )
@@ -50,28 +49,32 @@ _CART_TOUCHED: dict[int, str] = {}  # user id -> ISO time of last change
 _SAVED_SHIPPING: dict[int, dict] = {}
 
 
-# Which checkout question each buyer has been asked and is yet to answer:
-# {user_id: {"stage": STAGE_NAME | STAGE_ADDRESS, "at": ISO time asked}}.
-_CHECKOUT_STAGE: dict[int, dict] = {}
+# The one typed answer the bot is waiting for from each buyer, if any:
+#   {user_id: {"stage": STAGE_NAME | STAGE_ADDRESS | STAGE_WEIGHT,
+#              "at": ISO time asked, "product_id": for STAGE_WEIGHT}}
+# Saved to disk, so the question on the buyer's screen still works after a restart.
+_AWAITING: dict[int, dict] = {}
 
 
-def set_checkout_stage(user_id: int, stage: str | None):
+def _set_awaiting(user_id: int, stage: str | None, **extra):
     if stage is None:
-        _CHECKOUT_STAGE.pop(user_id, None)
+        _AWAITING.pop(user_id, None)
     else:
-        _CHECKOUT_STAGE[user_id] = {"stage": stage, "at": datetime.now(timezone.utc).isoformat()}
+        _AWAITING[user_id] = {
+            "stage": stage, "at": datetime.now(timezone.utc).isoformat(), **extra
+        }
     save_carts(user_id)
 
 
-def checkout_stage(user_id: int) -> str | None:
+def _awaiting(user_id: int) -> dict | None:
     """
-    The question this buyer's next message answers, or None.
+    The pending question for this buyer, or None.
 
     A question left unanswered for CHECKOUT_TIMEOUT_MINUTES lapses, so that
     someone who wanders off and writes to the shop days later isn't taken to
-    be giving their shipping name.
+    be giving their shipping name or a number of grams.
     """
-    entry = _CHECKOUT_STAGE.get(user_id)
+    entry = _AWAITING.get(user_id)
     if not entry:
         return None
     try:
@@ -81,12 +84,34 @@ def checkout_stage(user_id: int) -> str | None:
     fresh = asked and datetime.now(timezone.utc) - asked <= timedelta(
         minutes=config.CHECKOUT_TIMEOUT_MINUTES
     )
-    if not fresh or not CARTS.get(user_id):
-        _CHECKOUT_STAGE.pop(user_id, None)
-        if not (_SAVED_SHIPPING.get(user_id) or {}).get("address"):
-            _SAVED_SHIPPING.pop(user_id, None)  # a name on its own is no use later
+    in_checkout = entry.get("stage") in (STAGE_NAME, STAGE_ADDRESS)
+    if not fresh or (in_checkout and not CARTS.get(user_id)):
+        _AWAITING.pop(user_id, None)
+        _drop_partial_shipping(user_id)
         return None
-    return entry["stage"]
+    return entry
+
+
+def _drop_partial_shipping(user_id: int):
+    """A name with no address is only useful mid-checkout; don't keep it after."""
+    if not (_SAVED_SHIPPING.get(user_id) or {}).get("address"):
+        _SAVED_SHIPPING.pop(user_id, None)
+
+
+def set_checkout_stage(user_id: int, stage: str | None):
+    _set_awaiting(user_id, stage)
+
+
+def checkout_stage(user_id: int) -> str | None:
+    """STAGE_NAME or STAGE_ADDRESS if this buyer's next message answers it."""
+    entry = _awaiting(user_id)
+    return entry["stage"] if entry and entry["stage"] in (STAGE_NAME, STAGE_ADDRESS) else None
+
+
+def weight_entry_product(user_id: int) -> str | None:
+    """Id of the product this buyer has been asked to type a weight for."""
+    entry = _awaiting(user_id)
+    return entry.get("product_id") if entry and entry["stage"] == STAGE_WEIGHT else None
 
 
 class _InCheckout(filters.MessageFilter):
@@ -96,7 +121,15 @@ class _InCheckout(filters.MessageFilter):
         return bool(message.from_user) and checkout_stage(message.from_user.id) is not None
 
 
+class _InWeightEntry(filters.MessageFilter):
+    """Passes messages from a buyer who has been asked how many grams they want."""
+
+    def filter(self, message):
+        return bool(message.from_user) and weight_entry_product(message.from_user.id) is not None
+
+
 IN_CHECKOUT = _InCheckout()
+IN_WEIGHT_ENTRY = _InWeightEntry()
 
 
 def remember_shipping(user_id: int, context, name: str, address: str):
@@ -137,7 +170,7 @@ def pending_name(user_id: int, context):
 
 def forget_shipping(user_id: int, context):
     """Drop a buyer's details and checkout progress. Call before save_carts()."""
-    _CHECKOUT_STAGE.pop(user_id, None)
+    _AWAITING.pop(user_id, None)
     context.user_data.pop("shipping_name", None)
     context.user_data.pop("shipping_address", None)
     _SAVED_SHIPPING.pop(user_id, None)
@@ -149,14 +182,17 @@ def save_carts(user_id: int | None = None):
     if user_id is not None:
         _CART_TOUCHED[user_id] = now
     data = {}
-    for uid, items in CARTS.items():
+    for uid in set(CARTS) | set(_AWAITING):
+        items = CARTS.get(uid) or []
         if not items:
             _SAVED_SHIPPING.pop(uid, None)  # no cart, nothing to ship: don't keep an address
-            _CHECKOUT_STAGE.pop(uid, None)
-            continue
+            if (_AWAITING.get(uid) or {}).get("stage") != STAGE_WEIGHT:
+                # Checkout needs a cart; only a weight question outlives an empty one.
+                _AWAITING.pop(uid, None)
+                continue
         data[str(uid)] = {"at": _CART_TOUCHED.get(uid, now), "items": items}
-        if uid in _CHECKOUT_STAGE:
-            data[str(uid)]["checkout"] = _CHECKOUT_STAGE[uid]
+        if uid in _AWAITING:
+            data[str(uid)]["checkout"] = _AWAITING[uid]
         if uid in _SAVED_SHIPPING:
             data[str(uid)]["ship"] = _SAVED_SHIPPING[uid]
     try:
@@ -174,7 +210,7 @@ def load_carts() -> int:
     CARTS.clear()
     _CART_TOUCHED.clear()
     _SAVED_SHIPPING.clear()
-    _CHECKOUT_STAGE.clear()
+    _AWAITING.clear()
     try:
         with open(config.CARTS_FILE, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -200,6 +236,16 @@ def load_carts() -> int:
         except (KeyError, TypeError, ValueError):
             logger.warning("Skipping a malformed saved cart")
             continue
+        stage = entry.get("checkout")
+        if not (
+            isinstance(stage, dict) and isinstance(stage.get("at"), str)
+            and stage.get("stage") in (STAGE_NAME, STAGE_ADDRESS, STAGE_WEIGHT)
+        ):
+            stage = None
+        if stage and (items or stage["stage"] == STAGE_WEIGHT):
+            _AWAITING[user_id] = {"stage": stage["stage"], "at": stage["at"]}
+            if stage.get("product_id") is not None:
+                _AWAITING[user_id]["product_id"] = str(stage["product_id"])
         # Abandoned baskets are dropped rather than kept at stale prices forever.
         if items and touched >= cutoff:
             CARTS[user_id] = items
@@ -207,21 +253,14 @@ def load_carts() -> int:
             ship = entry.get("ship")
             if isinstance(ship, dict) and isinstance(ship.get("name"), str) and isinstance(ship.get("address"), str):
                 _SAVED_SHIPPING[user_id] = {"name": ship["name"], "address": ship["address"]}
-            stage = entry.get("checkout")
-            if (
-                isinstance(stage, dict) and stage.get("stage") in (STAGE_NAME, STAGE_ADDRESS)
-                and isinstance(stage.get("at"), str)
-            ):
-                _CHECKOUT_STAGE[user_id] = {"stage": stage["stage"], "at": stage["at"]}
     return len(CARTS)
 
 # Checkout questions. Where each buyer is in them is kept by this module (see
-# _CHECKOUT_STAGE) and saved with the cart, not held inside a
+# _AWAITING) and saved with the cart, not held inside a
 # ConversationHandler, whose state is lost when the process restarts.
 STAGE_NAME, STAGE_ADDRESS = "name", "address"
-
-# Conversation state for manual weight entry
-WEIGHT_ENTRY = 100
+# Same mechanism for "Enter Quantity Manually" on by-weight products.
+STAGE_WEIGHT = "weight"
 
 
 # ---------------------------------------------------------------------------
@@ -623,6 +662,24 @@ def _set_pending_weight(context: ContextTypes.DEFAULT_TYPE, product_id: str, gra
     store[product_id] = grams
 
 
+def _split_weight_button(data: str):
+    """
+    'wadd:tea:150' -> ('tea', 150.0). Each weight button states the grams it
+    means, so it does what its label says even if the bot restarted since it
+    was shown. Returns (product_id, None) for a button without a usable number.
+    """
+    body = data.split(":", 1)[1]
+    product_id, sep, grams = body.rpartition(":")
+    if sep:
+        try:
+            value = float(grams)
+            if value == value and value not in (float("inf"), float("-inf")):
+                return product_id, value
+        except ValueError:
+            pass
+    return body, None
+
+
 def _render_weighted_product(product: dict, tiers: list, grams: float):
     total = sheets.price_for_weight(tiers, grams)
     product_id = product["id"]
@@ -641,11 +698,16 @@ def _render_weighted_product(product: dict, tiers: list, grams: float):
         [
             [InlineKeyboardButton("Enter Quantity Manually", callback_data=f"wmanual:{product_id}")],
             [
-                InlineKeyboardButton(f"▲ +{step:g}", callback_data=f"wadj:{product_id}:{step}"),
+                InlineKeyboardButton(f"▲ +{step:g}", callback_data=f"wadj:{product_id}:{grams + step:.10g}"),
                 InlineKeyboardButton(f"🛒 £{total:.2f}", callback_data="noop"),
-                InlineKeyboardButton(f"▼ -{step:g}", callback_data=f"wadj:{product_id}:-{step}"),
+                InlineKeyboardButton(f"▼ -{step:g}", callback_data=f"wadj:{product_id}:{grams - step:.10g}"),
             ],
-            [InlineKeyboardButton(f"Add to Cart: {grams:g}g [£{total:.2f}]", callback_data=f"wadd:{product_id}")],
+            [
+                InlineKeyboardButton(
+                    f"Add to Cart: {grams:g}g [£{total:.2f}]",
+                    callback_data=f"wadd:{product_id}:{grams:.10g}",
+                )
+            ],
             [InlineKeyboardButton("⬅ Back", callback_data=f"cat:{product.get('category', '')}")],
         ]
     )
@@ -654,7 +716,7 @@ def _render_weighted_product(product: dict, tiers: list, grams: float):
 
 async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    _, product_id, delta_str = query.data.split(":")
+    product_id, target = _split_weight_button(query.data)
     product = sheets.get_product(product_id)
     if not product:
         await query.answer("That item is no longer available.", show_alert=True)
@@ -662,11 +724,12 @@ async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
     min_grams = tiers[0][0]
-    current = _pending_weight(context, product_id, default=min_grams)
-    new_grams = max(min_grams, current + float(delta_str))
+    new_grams = max(min_grams, target if target is not None else min_grams)
     _set_pending_weight(context, product_id, new_grams)
 
     await query.answer()
+    if query.message.reply_markup == _render_weighted_product(product, tiers, new_grams)[1]:
+        return  # already at the minimum: nothing to redraw
     text, keyboard = _render_weighted_product(product, tiers, new_grams)
     if query.message.photo:
         caption = text if len(text) <= 1024 else text[:1021] + "..."
@@ -677,40 +740,44 @@ async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def weight_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user_id = update.effective_user.id
     await query.answer()
     product_id = query.data.split(":", 1)[1]
-    # They've left checkout to pick a quantity; the number they type next is
-    # grams, not a shipping name.
-    if update.effective_user.id in _CHECKOUT_STAGE:
-        set_checkout_stage(update.effective_user.id, None)
-    context.user_data["weight_product_id"] = product_id
+    # Replaces any checkout question: they've left checkout to pick a quantity,
+    # so the number they type next is grams, not a shipping name.
+    _drop_partial_shipping(user_id)
+    _set_awaiting(user_id, STAGE_WEIGHT, product_id=product_id)
     prompt = "How many grams would you like? Reply with a number, e.g. 150"
     if query.message.photo:
         await query.edit_message_caption(caption=prompt)
     else:
         await query.edit_message_text(prompt)
-    return WEIGHT_ENTRY
 
 
 async def weight_manual_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    product_id = context.user_data.get("weight_product_id")
+    user_id = update.effective_user.id
+    product_id = weight_entry_product(user_id)
     product = sheets.get_product(product_id) if product_id else None
-    if not product:
+    if not product or not sheets.is_weighted_product(product):
+        _set_awaiting(user_id, None)
         await update.message.reply_text("That item is no longer available.")
-        return ConversationHandler.END
+        return
 
     tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
     min_grams = tiers[0][0]
     try:
-        grams = float(update.message.text.strip())
+        grams = float(update.message.text.strip().lower().removesuffix("g").strip())
+        if grams != grams or grams in (float("inf"), float("-inf")):
+            raise ValueError
     except ValueError:
         await update.message.reply_text("Please reply with a number, e.g. 150")
-        return WEIGHT_ENTRY
+        return  # still waiting for a number
 
     if grams < min_grams:
         await update.message.reply_text(f"Minimum quantity is {min_grams:g}g. Try again.")
-        return WEIGHT_ENTRY
+        return
 
+    _set_awaiting(user_id, None)
     _set_pending_weight(context, product_id, grams)
     text, keyboard = _render_weighted_product(product, tiers, grams)
     image_url = product.get("image_url")
@@ -720,29 +787,32 @@ async def weight_manual_receive(update: Update, context: ContextTypes.DEFAULT_TY
             await update.message.reply_photo(
                 photo=image_url, caption=caption, reply_markup=keyboard, parse_mode="Markdown"
             )
-            return ConversationHandler.END
+            return
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not send product image (%s): %s", image_url, exc)
     await update.message.reply_text(text, reply_markup=keyboard, parse_mode="Markdown")
-    return ConversationHandler.END
 
 
 async def weight_manual_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _set_awaiting(update.effective_user.id, None)
     await update.message.reply_text("Cancelled.")
-    return ConversationHandler.END
 
 
 async def weight_add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    product_id = query.data.split(":", 1)[1]
+    product_id, grams = _split_weight_button(query.data)
     product = sheets.get_product(product_id)
-    if not product:
+    if not product or not sheets.is_weighted_product(product):
         await query.answer("That item is no longer available.", show_alert=True)
         return
 
     tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
     min_grams = tiers[0][0]
-    grams = _pending_weight(context, product_id, default=min_grams)
+    if grams is None:
+        grams = _pending_weight(context, product_id, default=min_grams)
+    if grams < min_grams:
+        await query.answer(f"The minimum is now {min_grams:g}g.", show_alert=True)
+        return
     total = sheets.price_for_weight(tiers, grams)
 
     cart = _cart(update.effective_user.id)
@@ -1351,14 +1421,6 @@ def main():
             Application.builder().token(config.TELEGRAM_BOT_TOKEN).post_init(on_startup).build()
         )
 
-        weight_conv = ConversationHandler(
-            entry_points=[CallbackQueryHandler(weight_manual_start, pattern="^wmanual:")],
-            states={
-                WEIGHT_ENTRY: [MessageHandler(filters.TEXT & ~filters.COMMAND, weight_manual_receive)],
-            },
-            fallbacks=[CommandHandler("cancel", weight_manual_cancel)],
-        )
-
         # Checkout and weight entry go first, so /cancel inside them cancels
         # them rather than being taken as "/cancel <order_id>", and typed
         # answers reach them before the customer-message relay.
@@ -1368,7 +1430,11 @@ def main():
         app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND & IN_CHECKOUT, checkout_text)
         )
-        app.add_handler(weight_conv)
+        app.add_handler(CallbackQueryHandler(weight_manual_start, pattern="^wmanual:"))
+        app.add_handler(CommandHandler("cancel", weight_manual_cancel, filters=IN_WEIGHT_ENTRY))
+        app.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND & IN_WEIGHT_ENTRY, weight_manual_receive)
+        )
         app.add_handler(CommandHandler("start", start))
         app.add_handler(CommandHandler("about", about_command))
         app.add_handler(CommandHandler("help", help_command))

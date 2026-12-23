@@ -399,7 +399,7 @@ def clean_carts():
     bot.CARTS.clear()
     bot._CART_TOUCHED.clear()
     bot._SAVED_SHIPPING.clear()
-    bot._CHECKOUT_STAGE.clear()
+    bot._AWAITING.clear()
     if os.path.exists(simulate.config.CARTS_FILE):
         os.remove(simulate.config.CARTS_FILE)
 
@@ -868,7 +868,7 @@ def test_half_given_name_is_encrypted_on_disk_and_gone_after_the_order():
     raw = open(simulate.config.CARTS_FILE).read()
     assert '"checkout"' in raw and "Alice" not in raw and "Smith" not in raw
     says(w, 101, "1 High St")
-    assert open(simulate.config.CARTS_FILE).read() == "{}" and bot._CHECKOUT_STAGE == {}
+    assert open(simulate.config.CARTS_FILE).read() == "{}" and bot._AWAITING == {}
 
 
 def test_ordinary_messages_still_reach_the_admin_when_not_checking_out():
@@ -883,7 +883,7 @@ def test_unanswered_question_lapses_so_a_later_message_is_not_taken_as_a_name():
     fill_cart(w)
     tap_checkout(w)
     says(w, 101, "Alice Smith")
-    bot._CHECKOUT_STAGE[101]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
+    bot._AWAITING[101]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
     bot.save_carts()
     restart_everything(w)
     says(w, 101, "Is my parcel on its way?")
@@ -1067,3 +1067,132 @@ def test_live_dispatch_cancel_means_checkout_inside_it_and_order_outside_it(monk
     live.text(101, "/cancel")
     assert "Usage: /cancel <order_id>" in live.to(101)[-1]
     live.stop()
+
+
+# ---------------------------------------------------------------------------
+# custom weight entry resumes after a restart
+# ---------------------------------------------------------------------------
+
+def test_live_dispatch_weight_entry_resumes_across_a_real_restart(monkeypatch):
+    w = fresh_world()
+    clean_carts()
+
+    first = LiveBot(monkeypatch)
+    first.tap(101, "wmanual:tea")              # cart is empty: nothing else to hang this on
+    assert "How many grams" in first.to(101)[-1]
+    first.stop()
+
+    second = LiveBot(monkeypatch)              # restarted while they were deciding
+    assert bot.weight_entry_product(101) == "tea"
+    second.text(101, "150")
+    assert "Assam Tea" in second.to(101)[-1]
+    assert not any("Reply to this message" in m for m in second.to(ADMIN))   # not relayed as a query
+    second.stop()
+
+    third = LiveBot(monkeypatch)               # and again before they tap Add
+    third.tap(101, "wadd:tea:150")             # the button states its own grams
+    assert bot.CARTS[101][0]["grams"] == 150.0 and bot.CARTS[101][0]["price_gbp"] == 67.5
+    third.text(101, "150")                     # entry is finished: now just a message
+    assert "150" in third.to(ADMIN)[-1] and len(bot.CARTS[101]) == 1
+    third.stop()
+
+
+def test_weight_button_adds_what_its_label_says_even_with_no_memory():
+    w = fresh_world()
+    clean_carts()
+    product = simulate.sheets.get_product("tea")
+    tiers = simulate.sheets.parse_weight_tiers(product["weight_tiers"])
+    _, keyboard = bot._render_weighted_product(product, tiers, 150.0)
+    add = next(b for row in keyboard.inline_keyboard for b in row if b.text.startswith("Add to Cart"))
+    assert "150g" in add.text and "£67.50" in add.text
+    tap = Tap(w, 101, add.callback_data)       # fresh context: no remembered weight at all
+    run(bot.weight_add_to_cart(tap.update, tap.context))
+    assert bot.CARTS[101][0]["grams"] == 150.0 and bot.CARTS[101][0]["price_gbp"] == 67.5
+
+
+def test_plus_and_minus_buttons_are_absolute_and_never_go_below_the_minimum():
+    product = simulate.sheets.get_product("tea")
+    tiers = simulate.sheets.parse_weight_tiers(product["weight_tiers"])
+    _, keyboard = bot._render_weighted_product(product, tiers, 150.0)
+    data = [b.callback_data for row in keyboard.inline_keyboard for b in row]
+    assert "wadj:tea:200" in data and "wadj:tea:100" in data
+    assert all(len(d.encode()) <= 64 for d in data)   # Telegram's limit on button data
+    assert bot._split_weight_button("wadd:tea:150") == ("tea", 150.0)
+    assert bot._split_weight_button("wadd:tea") == ("tea", None)
+    assert bot._split_weight_button("wadd:tea:nan") == ("tea:nan", None)
+
+
+def test_weight_button_below_a_raised_minimum_is_refused():
+    w = fresh_world()
+    clean_carts()
+    w.products[1]["weight_tiers"] = "100:0.45;250:0.40"
+    tap = Tap(w, 101, "wadd:tea:60")
+    run(bot.weight_add_to_cart(tap.update, tap.context))
+    assert not bot.CARTS.get(101) and "minimum is now 100g" in tap.alerts[-1]
+
+
+def start_weight_entry(w, user_id=101, product="tea"):
+    manual = Button(w, user_id, f"wmanual:{product}")
+    manual.update.callback_query.message = SimpleNamespace(photo=None)
+    run(bot.weight_manual_start(manual.update, manual.context))
+
+
+def types_weight(w, user_id, text):
+    update, ctx = w.message(user_id, "alice", text), w.context(user_id)
+    update.message.from_user = update.effective_user
+    if bot.IN_WEIGHT_ENTRY.filter(update.message):
+        run(bot.weight_manual_receive(update, ctx))
+        return True
+    return False
+
+
+def test_bad_or_too_small_number_keeps_waiting_across_a_restart():
+    w = fresh_world()
+    clean_carts()
+    start_weight_entry(w)
+    assert types_weight(w, 101, "lots") and "reply with a number" in w.messages_to(101)[-1]
+    restart_everything(w)
+    assert types_weight(w, 101, "10") and "Minimum quantity is 50g" in w.messages_to(101)[-1]
+    restart_everything(w)
+    assert types_weight(w, 101, "150g") and "Assam Tea" in w.messages_to(101)[-1]
+    assert not types_weight(w, 101, "150")     # answered: no longer waiting
+
+
+def test_weight_question_lapses_and_cancel_clears_it():
+    w = fresh_world()
+    clean_carts()
+    start_weight_entry(w)
+    bot._AWAITING[101]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
+    bot.save_carts()
+    restart_everything(w)
+    assert not types_weight(w, 101, "150")
+
+    start_weight_entry(w)
+    run(bot.weight_manual_cancel(w.message(101, "alice", "/cancel"), w.context(101)))
+    restart_everything(w)
+    assert bot.weight_entry_product(101) is None
+    assert open(simulate.config.CARTS_FILE).read() == "{}"
+
+
+def test_weight_entry_for_a_withdrawn_product_ends_cleanly():
+    w = fresh_world()
+    clean_carts()
+    start_weight_entry(w)
+    restart_everything(w)
+    del w.products[1]
+    assert types_weight(w, 101, "150") and "no longer available" in w.messages_to(101)[-1]
+    assert bot.weight_entry_product(101) is None
+
+
+def test_checkout_and_weight_entry_do_not_steal_each_others_answers():
+    w = fresh_world()
+    fill_cart(w)
+    tap_checkout(w)
+    says(w, 101, "Alice Smith")                # checkout now wants the address
+    start_weight_entry(w)                      # buyer goes off to add tea instead
+    restart_everything(w)
+    assert bot.checkout_stage(101) is None and bot.weight_entry_product(101) == "tea"
+    assert bot._SAVED_SHIPPING == {}           # the lone name is not kept
+    assert types_weight(w, 101, "150") and w.orders == []
+    tap_checkout(w)                            # back to checkout: weight question is replaced
+    assert bot.weight_entry_product(101) is None and bot.checkout_stage(101) == bot.STAGE_NAME
