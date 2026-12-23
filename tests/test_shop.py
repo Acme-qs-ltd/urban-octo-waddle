@@ -382,3 +382,86 @@ def test_real_order_write_adds_the_stock_column_header_once(monkeypatch):
     s.append_order({"order_id": "ord1", "stock_items": "tee:1"})
     assert ws.values[0][-1] == "stock_items" and len(ws.values[0]) == 13
     assert ws.values[1][0] == "ord1" and ws.values[1][12] == "tee:1"
+
+
+# ---------------------------------------------------------------------------
+# carts survive a restart
+# ---------------------------------------------------------------------------
+
+def restart():
+    """What a process restart does to carts: memory is gone, the file is read."""
+    bot.CARTS.clear()
+    bot._CART_TOUCHED.clear()
+    return bot.load_carts()
+
+
+def clean_carts():
+    bot.CARTS.clear()
+    bot._CART_TOUCHED.clear()
+    if os.path.exists(simulate.config.CARTS_FILE):
+        os.remove(simulate.config.CARTS_FILE)
+
+
+def test_cart_survives_a_restart_and_still_checks_out():
+    w = fresh_world()
+    clean_carts()
+    tap = Tap(w, 101, "add:tee")
+    run(bot.add_to_cart(tap.update, tap.context))
+    run(bot.add_to_cart(tap.update, tap.context))
+    tap = Tap(w, 101, "wadd:tea")
+    tap.context.user_data["pending_weight"] = {"tea": 150.0}
+    run(bot.weight_add_to_cart(tap.update, tap.context))
+    before = [dict(i) for i in bot.CARTS[101]]
+
+    assert restart() == 1
+    assert bot.CARTS[101] == before and bot.CARTS[101][0]["qty"] == 2
+
+    ctx = w.context(101)
+    ctx.user_data.update(shipping_name="A", shipping_address="B")
+    run(bot.finalize_order(w.message(101, "alice"), ctx))
+    assert w.orders[0]["total_gbp"] == 36.0 + 67.5 and (w.stock("tee"), w.stock("tea")) == (0, 250)
+
+
+def test_cleared_and_checked_out_carts_do_not_come_back():
+    w = fresh_world()
+    clean_carts()
+    for user in (101, 202):
+        tap = Tap(w, user, "add:tee")
+        run(bot.add_to_cart(tap.update, tap.context))
+    ctx = w.context(101)
+    ctx.user_data.update(shipping_name="A", shipping_address="B")
+    run(bot.finalize_order(w.message(101, "alice"), ctx))  # 101 checks out
+    bot.CARTS[202] = []
+    bot.save_carts(202)  # 202 clears
+    assert restart() == 0 and bot.CARTS == {}
+
+
+def test_abandoned_cart_is_dropped_after_the_ttl():
+    w = fresh_world()
+    clean_carts()
+    for user in (101, 202):
+        tap = Tap(w, user, "add:tee")
+        run(bot.add_to_cart(tap.update, tap.context))
+    bot._CART_TOUCHED[101] = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    bot.save_carts()
+    assert restart() == 1 and list(bot.CARTS) == [202]
+
+
+def test_corrupt_or_missing_carts_file_starts_empty_instead_of_crashing():
+    clean_carts()
+    assert restart() == 0
+    with open(simulate.config.CARTS_FILE, "w") as handle:
+        handle.write('{"101": {"at": "2026-01-01T00:00:00+00:00", "items": [{"id": "tee"')
+    assert restart() == 0
+    with open(simulate.config.CARTS_FILE, "w") as handle:
+        handle.write('{"x": {"items": 5}, "303": "nonsense"}')
+    assert restart() == 0
+
+
+def test_unwritable_carts_file_does_not_break_the_buyer(monkeypatch):
+    w = fresh_world()
+    clean_carts()
+    monkeypatch.setattr(simulate.config, "CARTS_FILE", "/nonexistent-dir/carts.json")
+    tap = Tap(w, 101, "add:tee")
+    run(bot.add_to_cart(tap.update, tap.context))
+    assert bot.CARTS[101][0]["qty"] == 1 and "Added" in tap.alerts[-1]

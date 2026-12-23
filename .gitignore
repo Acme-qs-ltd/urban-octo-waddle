@@ -26,4 +26,6 @@ __pycache__/
 # Bot runtime state and Google OAuth token
 bot_state.json
 bot_state.json.tmp
+carts.json
+carts.json.tmp
 authorized_user.json

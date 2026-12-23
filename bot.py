@@ -1,9 +1,10 @@
+import json
 import logging
 import os
 import re
 import tempfile
 import uuid
-from datetime import datetime, time as dtime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -38,9 +39,66 @@ ABOUT_TEXT = (
 )
 
 
-# In-memory cart storage: {telegram_user_id: [{"id", "name", "price_gbp", "qty"}]}
-# NOTE: this resets on restart. Swap for a database if you need durability.
+# Cart storage: {telegram_user_id: [{"id", "name", "price_gbp", "qty", "units"}]}
+# Held in memory and mirrored to config.CARTS_FILE on every change, so a restart
+# or redeploy doesn't empty anyone's basket.
 CARTS: dict[int, list[dict]] = {}
+_CART_TOUCHED: dict[int, str] = {}  # user id -> ISO time of last change
+
+
+def save_carts(user_id: int | None = None):
+    """Write all non-empty carts to disk. Pass the user whose cart just changed."""
+    now = datetime.now(timezone.utc).isoformat()
+    if user_id is not None:
+        _CART_TOUCHED[user_id] = now
+    data = {
+        str(uid): {"at": _CART_TOUCHED.get(uid, now), "items": items}
+        for uid, items in CARTS.items()
+        if items
+    }
+    try:
+        tmp = f"{config.CARTS_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, config.CARTS_FILE)  # atomic: never leaves a half-written file
+    except OSError:
+        # A cart that isn't saved is an annoyance; a failed tap is worse.
+        logger.exception("Could not save carts to %s", config.CARTS_FILE)
+
+
+def load_carts() -> int:
+    """Restore carts saved by a previous run. Returns how many were restored."""
+    CARTS.clear()
+    _CART_TOUCHED.clear()
+    try:
+        with open(config.CARTS_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        logger.exception("Carts file unreadable; starting with empty carts")
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=config.CART_TTL_DAYS)
+    for uid, entry in data.items():
+        try:
+            touched = datetime.fromisoformat(entry["at"])
+            items = [
+                {
+                    "id": str(i["id"]), "name": str(i["name"]), "price_gbp": float(i["price_gbp"]),
+                    "qty": int(i["qty"]), "units": float(i.get("units", 1)),
+                }
+                for i in entry["items"]
+            ]
+            user_id = int(uid)
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Skipping a malformed saved cart")
+            continue
+        # Abandoned baskets are dropped rather than kept at stale prices forever.
+        if items and touched >= cutoff:
+            CARTS[user_id] = items
+            _CART_TOUCHED[user_id] = entry["at"]
+    return len(CARTS)
 
 # Conversation states for checkout
 SHIPPING_NAME, SHIPPING_ADDRESS = range(2)
@@ -360,6 +418,7 @@ async def add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "units": 1,
             }
         )
+    save_carts(update.effective_user.id)
     await query.answer(f"Added {product['name']} to cart ✅")
 
 
@@ -514,6 +573,7 @@ async def weight_add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "units": grams if tracked else 0,
         }
     )
+    save_carts(update.effective_user.id)
     await query.answer(f"Added {grams:g}g of {product['name']} to cart ✅")
 
 
@@ -538,6 +598,7 @@ async def view_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     CARTS[update.effective_user.id] = []
+    save_carts(update.effective_user.id)
     await query.answer("Cart cleared.")
     await view_cart(update, context)
 
@@ -648,6 +709,7 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # clear cart now that the order is placed
     CARTS[user.id] = []
+    save_carts(user.id)
 
     uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
     buyer_text = (
@@ -1000,6 +1062,10 @@ def main():
     except RuntimeError as exc:
         logger.error(str(exc))
         raise SystemExit(1)
+
+    restored = load_carts()
+    if restored:
+        logger.info("Restored %d saved cart(s)", restored)
 
     try:
         app = (

@@ -35,6 +35,13 @@ set `WEIGHTED_STOCK_IN_GRAMS=0` and those items are left alone.
 The `Orders` tab gains a 13th column, `stock_items`; the bot adds the header
 itself on the first order.
 
+## Carts
+
+Baskets are saved to `carts.json` on every change and restored on startup, so
+a restart or redeploy doesn't empty them. A basket untouched for 7 days is
+dropped. With Docker both this file and the payment state live in the `/data`
+volume, so keep that volume when you redeploy.
+
 ## Admin commands
 
 - `/today` the briefing on demand
@@ -69,6 +76,6 @@ Set the `.env` values as the host's secrets rather than committing them.
 
 ## Known limits
 
-- Carts are held in memory and reset if the bot restarts.
+- A buyer who is part-way through typing their address when the bot restarts has to tap Checkout again. Their cart is kept.
 - Edit stock in the Sheet whenever you like; the bot reads the live figure at checkout.
 - One receive address is reused for every order.

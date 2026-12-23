@@ -20,6 +20,7 @@ os.environ["BTC_RECEIVE_ADDRESS"] = "bc1qsimulatedshopaddress"
 os.environ["ADMIN_CHAT_ID"] = "1"
 os.environ["GOOGLE_SHEET_ID"] = "simulation"
 os.environ["STATE_FILE"] = os.path.join(tempfile.mkdtemp(), "state.json")
+os.environ["CARTS_FILE"] = os.path.join(os.path.dirname(os.environ["STATE_FILE"]), "carts.json")
 
 from cryptography.fernet import Fernet  # noqa: E402
 

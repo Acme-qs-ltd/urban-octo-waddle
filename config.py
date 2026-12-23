@@ -42,6 +42,10 @@ LOW_STOCK_THRESHOLD = int(os.getenv("LOW_STOCK_THRESHOLD", "3"))
 WEIGHTED_STOCK_IN_GRAMS = os.getenv("WEIGHTED_STOCK_IN_GRAMS", "1").lower() not in ("0", "false", "no")
 # Small local file remembering which transactions have been handled.
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
+# Where baskets are kept so they survive a restart, and how long an untouched
+# basket is kept before it is dropped.
+CARTS_FILE = os.getenv("CARTS_FILE", "carts.json")
+CART_TTL_DAYS = float(os.getenv("CART_TTL_DAYS", "7"))
 
 REQUIRED = ["TELEGRAM_BOT_TOKEN", "BTC_RECEIVE_ADDRESS", "ADMIN_CHAT_ID", "GOOGLE_SHEET_ID", "SHEET_ENCRYPTION_KEY"]
 
