@@ -604,3 +604,93 @@ def test_checkout_rereads_the_sheet_instead_of_trusting_the_cache(monkeypatch):
     ws.get_all_records = lambda: (_ for _ in ()).throw(RuntimeError("Sheets down"))
     s.refresh_products()
     assert s.get_product("tee")["price_gbp"] == "20.00"   # outage: last good copy, not the sample catalog
+
+
+# ---------------------------------------------------------------------------
+# a mid-checkout price change keeps the name and address
+# ---------------------------------------------------------------------------
+
+class Confirm(Button):
+    """A tap on a button under a message the bot sent."""
+
+    def __init__(self, world, user_id, data):
+        super().__init__(world, user_id, data)
+        self.keyboard_removed = False
+        query = self.update.callback_query
+
+        async def reply_text(body, **kwargs):
+            await world._send(user_id, body, **kwargs)
+
+        async def edit_markup(reply_markup=None):
+            self.keyboard_removed = reply_markup is None
+
+        query.message = SimpleNamespace(reply_text=reply_text)
+        query.edit_message_reply_markup = edit_markup
+        self.update.message = None  # a button tap carries no typed message
+        self.update.effective_message = query.message
+
+
+def type_details_then_price_changes(w, name="Alice Smith", address="1 High St, Leeds"):
+    """Buyer gives name and address; the price moves before the order is placed."""
+    fill_cart(w)
+    ctx = w.context(101)
+    ctx.user_data.update(shipping_name=name, shipping_address=address)
+    w.products[0]["price_gbp"] = "25.00"
+    run(bot.finalize_order(w.message(101, "alice"), ctx))
+    assert w.orders == []
+    return ctx
+
+
+def test_one_tap_places_the_order_with_the_details_already_given():
+    w = fresh_world()
+    ctx = type_details_then_price_changes(w)
+    stopped = w.messages_to(101)[-1]
+    assert "Alice Smith" in stopped and "1 High St, Leeds" in stopped and "£18.00 → £25.00" in stopped
+
+    tap = Confirm(w, 101, "checkout:confirm")
+    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.ConversationHandler.END
+    assert tap.keyboard_removed and len(w.orders) == 1 and w.orders[0]["total_gbp"] == 25.0
+    assert not any("What name" in m for m in w.messages_to(101))  # never asked again
+    card = w.messages_to(ADMIN)[-1]
+    assert "Alice Smith, 1 High St, Leeds" in card
+    import crypto_utils
+    assert crypto_utils.decrypt(w.orders[0]["shipping_address"]) == "1 High St, Leeds"
+    assert "shipping_address" not in ctx.user_data  # forgotten once used
+
+
+def test_second_tap_on_the_same_button_does_not_order_twice():
+    w = fresh_world()
+    type_details_then_price_changes(w)
+    for _ in range(2):
+        tap = Confirm(w, 101, "checkout:confirm")
+        run(bot.checkout_confirm(tap.update, tap.context))
+    assert len(w.orders) == 1 and w.stock("tee") == 1
+
+
+def test_price_moving_again_before_the_tap_stops_again_and_still_keeps_details():
+    w = fresh_world()
+    type_details_then_price_changes(w)
+    w.products[0]["price_gbp"] = "30.00"
+    tap = Confirm(w, 101, "checkout:confirm")
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert w.orders == [] and "£25.00 → £30.00" in w.messages_to(101)[-1]
+    tap = Confirm(w, 101, "checkout:confirm")
+    run(bot.checkout_confirm(tap.update, tap.context))
+    assert w.orders[0]["total_gbp"] == 30.0
+
+
+def test_confirm_after_a_restart_asks_for_details_rather_than_shipping_to_nobody():
+    w = fresh_world()
+    ctx = type_details_then_price_changes(w)
+    ctx.user_data.clear()  # what a restart does to in-memory details
+    tap = Confirm(w, 101, "checkout:confirm")
+    assert run(bot.checkout_confirm(tap.update, tap.context)) == bot.SHIPPING_NAME
+    assert w.orders == [] and "What name" in w.messages_to(101)[-1]
+
+
+def test_details_are_not_carried_over_to_a_later_order_or_a_cleared_cart():
+    w = fresh_world()
+    ctx = type_details_then_price_changes(w)
+    clear = Button(w, 101, "cart:clear")
+    run(bot.clear_cart(clear.update, clear.context))
+    assert "shipping_name" not in ctx.user_data and "shipping_address" not in ctx.user_data

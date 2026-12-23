@@ -674,6 +674,8 @@ async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     CARTS[update.effective_user.id] = []
     save_carts(update.effective_user.id)
+    context.user_data.pop("shipping_name", None)
+    context.user_data.pop("shipping_address", None)
     await query.answer("Cart cleared.")
     await view_cart(update, context)
 
@@ -695,6 +697,25 @@ async def checkout_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return SHIPPING_NAME
     await query.edit_message_text("What name should we ship to?")
     return SHIPPING_NAME
+
+
+async def checkout_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """'Place order at these prices': go ahead with the details already given."""
+    query = update.callback_query
+    await query.answer()
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)  # one tap, one order
+    except Exception:  # noqa: BLE001
+        pass
+    if not (context.user_data.get("shipping_name") and context.user_data.get("shipping_address")):
+        # The details are gone (the bot restarted in between), so ask again.
+        if not _cart(update.effective_user.id):
+            await query.message.reply_text("Your cart is empty.")
+            return ConversationHandler.END
+        await query.message.reply_text("What name should we ship to?")
+        return SHIPPING_NAME
+    await finalize_order(update, context)
+    return ConversationHandler.END
 
 
 async def checkout_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -722,22 +743,26 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         notes = reprice_cart(user.id, fresh=True)
     except Exception:  # noqa: BLE001
         logger.exception("Could not re-price cart for user %s", user.id)
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
             "is still saved. Please open /cart and try checkout again in a minute."
         )
         return
     cart = _cart(user.id)
     if not cart:
-        await update.message.reply_text(_changes_text(notes) + "Your cart is empty, so no order was placed.")
+        await update.effective_message.reply_text(_changes_text(notes) + "Your cart is empty, so no order was placed.")
         return
     if notes:
-        await update.message.reply_text(
+        # Their name and address stay in user_data, so going ahead is one tap.
+        await update.effective_message.reply_text(
             _changes_text(notes) + _cart_text(cart)
-            + "\n\nNo order has been placed yet. Tap Checkout to go ahead at these prices.",
+            + "\n\nNo order has been placed yet.\n\n"
+            f"Shipping to:\n{context.user_data.get('shipping_name', '')}\n"
+            f"{context.user_data.get('shipping_address', '')}",
             reply_markup=InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton("✅ Checkout", callback_data="checkout:start")],
+                    [InlineKeyboardButton("✅ Place order at these prices", callback_data="checkout:confirm")],
+                    [InlineKeyboardButton("✏️ Change shipping details", callback_data="checkout:start")],
                     [InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")],
                 ]
             ),
@@ -754,7 +779,7 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception:  # noqa: BLE001
         logger.exception("Could not price order for user %s", user.id)
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
             "is still saved. Please open /cart and try checkout again in a minute."
         )
@@ -770,14 +795,14 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         shortfalls = sheets.reserve_stock(needs)
     except Exception:  # noqa: BLE001
         logger.exception("Could not reserve stock for order %s", order_id)
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
             "is still saved. Please open /cart and try checkout again in a minute."
         )
         return
     if shortfalls:
         problems = "; ".join(_left_text(row, have) for row, have in shortfalls)
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"Sorry, someone got there first: {problems}. No order was placed, so please don't "
             f"send any payment. Open /cart, clear it and add what's still available."
         )
@@ -810,15 +835,18 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sheets.release_stock(order["stock_items"])
         except Exception:  # noqa: BLE001
             logger.exception("Could not return stock for unrecorded order %s", order_id)
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Sorry, we couldn't record your order just now, so please don't send any payment. "
             "Your cart is still saved. Open /cart and try checkout again in a minute."
         )
         return
 
-    # clear cart now that the order is placed
+    # clear cart now that the order is placed, and forget the address: it is in
+    # the Sheet (encrypted) and must not be reused for a later order unasked.
     CARTS[user.id] = []
     save_carts(user.id)
+    context.user_data.pop("shipping_name", None)
+    context.user_data.pop("shipping_address", None)
 
     uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
     buyer_text = (
@@ -829,7 +857,7 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"You'll get a message here as soon as it's confirmed, no need to send proof.\n\n"
         f"This order is held for {config.ORDER_EXPIRY_HOURS:g} hours."
     )
-    await update.message.reply_text(buyer_text, parse_mode="Markdown")
+    await update.effective_message.reply_text(buyer_text, parse_mode="Markdown")
 
     explorer_url = bitcoin_payment.explorer_address_url(
         config.BLOCK_EXPLORER_BASE_URL, config.BTC_RECEIVE_ADDRESS
@@ -1183,7 +1211,10 @@ def main():
         )
 
         checkout_conv = ConversationHandler(
-            entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
+            entry_points=[
+                CallbackQueryHandler(checkout_start, pattern="^checkout:start$"),
+                CallbackQueryHandler(checkout_confirm, pattern="^checkout:confirm$"),
+            ],
             states={
                 SHIPPING_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_name)],
                 SHIPPING_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checkout_address)],

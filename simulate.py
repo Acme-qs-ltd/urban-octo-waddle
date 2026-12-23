@@ -114,6 +114,7 @@ class World:
         msg = SimpleNamespace(text=text, reply_text=reply_text, reply_to_message=reply_to)
         return SimpleNamespace(
             message=msg,
+            effective_message=msg,
             effective_user=SimpleNamespace(id=user_id, username=username, full_name=username),
             effective_chat=SimpleNamespace(id=user_id),
         )
