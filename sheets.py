@@ -62,7 +62,7 @@ _FALLBACK_PRODUCTS = [
         "price_gbp": "0.00",
         "category": "Tea",
         "image_url": "",
-        "stock": "10",
+        "stock": "400",
         "weight_tiers": "50:0.50;100:0.45;250:0.40;500:0.35;1000:0.30",
     },
 ]
@@ -127,6 +127,7 @@ ORDER_HEADERS = [
     "order_id", "telegram_user_id", "telegram_username", "items",
     "total_gbp", "btc_amount", "btc_address", "status",
     "shipping_name", "shipping_address", "created_at", "paid_at",
+    "stock_items",
 ]
 
 
@@ -157,7 +158,15 @@ def _get_products_rows():
     global _products_cache, _products_cache_at
 
     if not is_auth_configured():
-        return list(_FALLBACK_PRODUCTS)
+        now = time.monotonic()
+        if _products_cache is not None and now - _products_cache_at < PRODUCTS_CACHE_SECONDS:
+            return _products_cache
+        try:
+            rows = _products_ws().get_all_records()
+            _products_cache, _products_cache_at = rows, time.monotonic()
+            return rows
+        except Exception:  # noqa: BLE001
+            return _products_cache or list(_FALLBACK_PRODUCTS)
 
     now = time.monotonic()
     if _products_cache is not None and now - _products_cache_at < PRODUCTS_CACHE_SECONDS:
@@ -194,7 +203,7 @@ def get_products(category=None):
     rows = _get_products_rows()
     products = []
     for r in rows:
-        if _to_int(r.get("stock")) <= 0:
+        if stock_of(r) <= 0:
             continue
         if category and r.get("category") != category:
             continue
@@ -208,7 +217,7 @@ def get_categories():
     seen = []
     for r in rows:
         cat = r.get("category")
-        if _to_int(r.get("stock")) > 0 and cat and cat not in seen:
+        if stock_of(r) > 0 and cat and cat not in seen:
             seen.append(cat)
     return seen
 
@@ -218,6 +227,41 @@ def get_product(product_id):
         if str(r.get("id")) == str(product_id):
             return r
     return None
+
+
+def refresh_products():
+    """Force the next Products read while preserving the last good copy on outage."""
+    global _products_cache_at
+    _products_cache_at = 0.0
+    return _get_products_rows()
+
+
+def _to_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def tracks_stock(product: dict) -> bool:
+    if not product:
+        return False
+    if is_weighted_product(product):
+        return bool(config.WEIGHTED_STOCK_IN_GRAMS)
+    return "stock" in product
+
+
+def stock_of(product: dict) -> float:
+    if not product:
+        return 0.0
+    stock = _to_float(product.get("stock"))
+    if is_weighted_product(product):
+        if not config.WEIGHTED_STOCK_IN_GRAMS:
+            return max(stock, 0.0)
+        tiers = parse_weight_tiers(product.get("weight_tiers"))
+        if tiers and stock < tiers[0][0]:
+            return 0.0
+    return max(stock, 0.0)
 
 
 def parse_weight_tiers(tier_str):
@@ -260,6 +304,151 @@ def price_for_weight(tiers, grams):
     return round(rate * grams, 2)
 
 
+def parse_stock_items(value):
+    if not value:
+        return {}
+    items = {}
+    for chunk in str(value).split(";"):
+        chunk = chunk.strip()
+        if not chunk or ":" not in chunk:
+            continue
+        product_id, amount = chunk.split(":", 1)
+        try:
+            items[product_id.strip()] = float(amount)
+        except ValueError:
+            continue
+    return items
+
+
+def format_stock_items(items):
+    if not items:
+        return ""
+    parts = []
+    for product_id, amount in items.items():
+        amount = float(amount)
+        rendered = f"{amount:g}"
+        parts.append(f"{product_id}:{rendered}")
+    return ";".join(parts)
+
+
+def plan_stock_change(rows, deltas, strict=True):
+    shortfalls = []
+    levels = {}
+    row_by_id = {str(row.get("id")): row for row in rows}
+    for product_id, delta in deltas.items():
+        row = row_by_id.get(str(product_id))
+        if not row:
+            continue
+        current = stock_of(row)
+        change = float(delta)
+        next_level = max(current + change, 0.0)
+        if change < 0 and strict and -change > current:
+            shortfalls.append((row, current))
+            continue
+        levels[str(product_id)] = next_level
+    if strict and shortfalls:
+        levels = {}
+    return shortfalls, levels
+
+
+def reserve_stock(deltas):
+    try:
+        ws = _products_ws()
+    except GoogleAuthNotConfigured:
+        return []
+    values = ws.get_all_values()
+    if not values:
+        return []
+    headers = [str(v).strip() for v in values[0]]
+    try:
+        id_col = headers.index("id")
+        stock_col = headers.index("stock")
+    except ValueError:
+        return []
+
+    rows = []
+    for row in values[1:]:
+        padded = row + [""] * (len(headers) - len(row))
+        record = dict(zip(headers, padded))
+        rows.append(record)
+
+    negative_deltas = {product_id: -float(amount) for product_id, amount in deltas.items()}
+    shortfalls, levels = plan_stock_change(rows, negative_deltas, strict=True)
+    if shortfalls:
+        return shortfalls
+
+    updates = []
+    for row_number, row in enumerate(values[1:], start=2):
+        padded = row + [""] * (len(headers) - len(row))
+        product_id = str(padded[id_col])
+        if product_id not in levels:
+            continue
+        value = levels[product_id]
+        rendered = int(value) if value.is_integer() else value
+        updates.append({
+            "range": f"{_column_letter(stock_col + 1)}{row_number}",
+            "values": [[rendered]],
+        })
+        padded[stock_col] = rendered
+        values[row_number - 1] = padded
+
+    if updates:
+        ws.batch_update(updates)
+    return []
+
+
+def release_stock(stock_items):
+    deltas = {product_id: amount for product_id, amount in parse_stock_items(stock_items).items()}
+    if not deltas:
+        return
+    ws = _products_ws()
+    values = ws.get_all_values()
+    if not values:
+        return
+    headers = [str(v).strip() for v in values[0]]
+    try:
+        id_col = headers.index("id")
+        stock_col = headers.index("stock")
+    except ValueError:
+        return
+    rows = []
+    for row in values[1:]:
+        padded = row + [""] * (len(headers) - len(row))
+        rows.append(dict(zip(headers, padded)))
+    shortfalls, levels = plan_stock_change(
+        rows,
+        {product_id: amount for product_id, amount in deltas.items()},
+        strict=False,
+    )
+    updates = []
+    for row_number, row in enumerate(values[1:], start=2):
+        padded = row + [""] * (len(headers) - len(row))
+        product_id = str(padded[id_col])
+        if product_id not in levels:
+            continue
+        value = levels[product_id]
+        rendered = int(value) if value.is_integer() else value
+        updates.append({
+            "range": f"{_column_letter(stock_col + 1)}{row_number}",
+            "values": [[rendered]],
+        })
+    if updates:
+        ws.batch_update(updates)
+
+
+def retake_stock(stock_items):
+    deltas = parse_stock_items(stock_items)
+    return reserve_stock(deltas)
+
+
+def _column_letter(column_number):
+    result = ""
+    while column_number:
+        column_number, remainder = divmod(column_number - 1, 26)
+        result = chr(65 + remainder) + result
+    return result
+
+
 def append_order(order: dict):
     """
     Write a new row to the Orders tab. `order` keys should match ORDER_HEADERS.
@@ -271,8 +460,21 @@ def append_order(order: dict):
     as "0123456789" or "12e4567890" was turned into a number, after which
     /confirm and /cancel could no longer find the order.
     """
+    ws = _orders_ws()
+    try:
+        values = ws.get_all_values()
+    except AttributeError:
+        values = []
+    headers = [str(v).strip() for v in values[0]] if values else []
+
+    for column_number, header in enumerate(ORDER_HEADERS, start=1):
+        if header not in headers:
+            headers.append(header)
+            if hasattr(ws, "update_cell"):
+                ws.update_cell(1, len(headers), header)
+
     row = [order.get(h, "") for h in ORDER_HEADERS]
-    _orders_ws().append_row(row, value_input_option="RAW")
+    ws.append_row(row, value_input_option="RAW")
 
 
 def get_all_orders():
@@ -285,6 +487,15 @@ def get_orders_by_user(user_id):
 
 def get_pending_orders():
     return [o for o in get_all_orders() if o.get("status") == "pending"]
+
+
+def get_low_stock_products(threshold):
+    low = []
+    threshold = max(_to_float(threshold, 0.0), 0.0)
+    for product in _get_products_rows():
+        if tracks_stock(product) and stock_of(product) <= threshold:
+            low.append(product)
+    return low
 
 
 def cancel_order(order_id, user_id):
@@ -301,6 +512,8 @@ def cancel_order(order_id, user_id):
     if order.get("status") != "pending":
         return False, "not_pending"
     update_order_status(order_id, "cancelled")
+    if order.get("stock_items"):
+        release_stock(order["stock_items"])
     return True, "ok"
 
 
@@ -315,8 +528,15 @@ def get_order(order_id):
     if row is None:
         return None
     values = ws.row_values(row)
-    values += [""] * (len(ORDER_HEADERS) - len(values))
-    return dict(zip(ORDER_HEADERS, values))
+    try:
+        headers = ws.row_values(1)
+    except AttributeError:
+        headers = ORDER_HEADERS
+    if not headers:
+        headers = ORDER_HEADERS
+    headers += [""] * (len(values) - len(headers))
+    values += [""] * (len(headers) - len(values))
+    return dict(zip(headers, values))
 
 
 def update_order_status(order_id, status, paid_at=None):

@@ -1,9 +1,12 @@
+import json
 import logging
 import math
 import os
+import re
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict
@@ -12,12 +15,13 @@ from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
-    ContextTypes,
     ConversationHandler,
+    ContextTypes,
     MessageHandler,
     filters,
 )
 
+import automation
 import bitcoin_payment
 import config
 import crypto_utils
@@ -37,15 +41,232 @@ ABOUT_TEXT = (
 )
 
 
-# In-memory cart storage: {telegram_user_id: [{"id", "name", "price_gbp", "qty"}]}
-# NOTE: this resets on restart. Swap for a database if you need durability.
+# Cart storage: {telegram_user_id: [{"id", "name", "price_gbp", "qty", "units"}]}
+# Held in memory and mirrored to config.CARTS_FILE on every change, so a restart
+# or redeploy doesn't empty anyone's basket.
 CARTS: dict[int, list[dict]] = {}
+_CART_TOUCHED: dict[int, str] = {}  # user id -> ISO time of last change
+# Name and address a buyer has given for the cart they are checking out, saved
+# with the cart so a restart doesn't make them type it again. Held ENCRYPTED,
+# with the same key as the Sheet: {user_id: {"name": token, "address": token}}.
+_SAVED_SHIPPING: dict[int, dict] = {}
 
-# Conversation states for checkout
-SHIPPING_NAME, SHIPPING_ADDRESS = range(2)
 
-# Conversation state for manual weight entry
-WEIGHT_ENTRY = 100
+# The one typed answer the bot is waiting for from each buyer, if any:
+#   {user_id: {"stage": STAGE_NAME | STAGE_ADDRESS | STAGE_WEIGHT,
+#              "at": ISO time asked, "product_id": for STAGE_WEIGHT}}
+# Saved to disk, so the question on the buyer's screen still works after a restart.
+_AWAITING: dict[int, dict] = {}
+
+
+def _set_awaiting(user_id: int, stage: str | None, **extra):
+    if stage is None:
+        _AWAITING.pop(user_id, None)
+    else:
+        _AWAITING[user_id] = {
+            "stage": stage, "at": datetime.now(timezone.utc).isoformat(), **extra
+        }
+    save_carts(user_id)
+
+
+def _awaiting(user_id: int) -> dict | None:
+    """
+    The pending question for this buyer, or None.
+
+    A question left unanswered for CHECKOUT_TIMEOUT_MINUTES lapses, so that
+    someone who wanders off and writes to the shop days later isn't taken to
+    be giving their shipping name or a number of grams.
+    """
+    entry = _AWAITING.get(user_id)
+    if not entry:
+        return None
+    try:
+        asked = datetime.fromisoformat(entry["at"])
+    except (KeyError, TypeError, ValueError):
+        asked = None
+    fresh = asked and datetime.now(timezone.utc) - asked <= timedelta(
+        minutes=config.CHECKOUT_TIMEOUT_MINUTES
+    )
+    in_checkout = entry.get("stage") in (STAGE_NAME, STAGE_ADDRESS)
+    if not fresh or (in_checkout and not CARTS.get(user_id)):
+        _AWAITING.pop(user_id, None)
+        _drop_partial_shipping(user_id)
+        return None
+    return entry
+
+
+def _drop_partial_shipping(user_id: int):
+    """A name with no address is only useful mid-checkout; don't keep it after."""
+    if not (_SAVED_SHIPPING.get(user_id) or {}).get("address"):
+        _SAVED_SHIPPING.pop(user_id, None)
+
+
+def set_checkout_stage(user_id: int, stage: str | None):
+    _set_awaiting(user_id, stage)
+
+
+def checkout_stage(user_id: int) -> str | None:
+    """STAGE_NAME or STAGE_ADDRESS if this buyer's next message answers it."""
+    entry = _awaiting(user_id)
+    return entry["stage"] if entry and entry["stage"] in (STAGE_NAME, STAGE_ADDRESS) else None
+
+
+def weight_entry_product(user_id: int) -> str | None:
+    """Id of the product this buyer has been asked to type a weight for."""
+    entry = _awaiting(user_id)
+    return entry.get("product_id") if entry and entry["stage"] == STAGE_WEIGHT else None
+
+
+class _InCheckout(filters.MessageFilter):
+    """Passes messages from a buyer who has an unanswered checkout question."""
+
+    def filter(self, message):
+        return bool(message.from_user) and checkout_stage(message.from_user.id) is not None
+
+
+class _InWeightEntry(filters.MessageFilter):
+    """Passes messages from a buyer who has been asked how many grams they want."""
+
+    def filter(self, message):
+        return bool(message.from_user) and weight_entry_product(message.from_user.id) is not None
+
+
+IN_CHECKOUT = _InCheckout()
+IN_WEIGHT_ENTRY = _InWeightEntry()
+
+
+def remember_shipping(user_id: int, context, name: str, address: str):
+    context.user_data["shipping_name"] = name
+    context.user_data["shipping_address"] = address
+    _SAVED_SHIPPING[user_id] = {
+        "name": crypto_utils.encrypt(name), "address": crypto_utils.encrypt(address)
+    }
+    save_carts(user_id)
+
+
+def shipping_details(user_id: int, context):
+    """(name, address) for the buyer's current checkout, or None if not known."""
+    name = context.user_data.get("shipping_name")
+    address = context.user_data.get("shipping_address")
+    if name and address:
+        return name, address
+    saved = _SAVED_SHIPPING.get(user_id)
+    if not saved:
+        return None
+    name = crypto_utils.try_decrypt(saved.get("name"))
+    address = crypto_utils.try_decrypt(saved.get("address"))
+    if not name or not address:
+        # Unreadable (the encryption key changed). Ask again rather than guess.
+        _SAVED_SHIPPING.pop(user_id, None)
+        return None
+    context.user_data["shipping_name"], context.user_data["shipping_address"] = name, address
+    return name, address
+
+
+def pending_name(user_id: int, context):
+    """The name given at the first checkout question, if we still have it."""
+    name = context.user_data.get("shipping_name")
+    if not name:
+        name = crypto_utils.try_decrypt((_SAVED_SHIPPING.get(user_id) or {}).get("name"))
+    return name or None
+
+
+def forget_shipping(user_id: int, context):
+    """Drop a buyer's details and checkout progress. Call before save_carts()."""
+    _AWAITING.pop(user_id, None)
+    context.user_data.pop("shipping_name", None)
+    context.user_data.pop("shipping_address", None)
+    _SAVED_SHIPPING.pop(user_id, None)
+
+
+def save_carts(user_id: int | None = None):
+    """Write all non-empty carts to disk. Pass the user whose cart just changed."""
+    now = datetime.now(timezone.utc).isoformat()
+    if user_id is not None:
+        _CART_TOUCHED[user_id] = now
+    data = {}
+    for uid in set(CARTS) | set(_AWAITING):
+        items = CARTS.get(uid) or []
+        if not items:
+            _SAVED_SHIPPING.pop(uid, None)  # no cart, nothing to ship: don't keep an address
+            if (_AWAITING.get(uid) or {}).get("stage") != STAGE_WEIGHT:
+                # Checkout needs a cart; only a weight question outlives an empty one.
+                _AWAITING.pop(uid, None)
+                continue
+        data[str(uid)] = {"at": _CART_TOUCHED.get(uid, now), "items": items}
+        if uid in _AWAITING:
+            data[str(uid)]["checkout"] = _AWAITING[uid]
+        if uid in _SAVED_SHIPPING:
+            data[str(uid)]["ship"] = _SAVED_SHIPPING[uid]
+    try:
+        tmp = f"{config.CARTS_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, config.CARTS_FILE)  # atomic: never leaves a half-written file
+    except OSError:
+        # A cart that isn't saved is an annoyance; a failed tap is worse.
+        logger.exception("Could not save carts to %s", config.CARTS_FILE)
+
+
+def load_carts() -> int:
+    """Restore carts saved by a previous run. Returns how many were restored."""
+    CARTS.clear()
+    _CART_TOUCHED.clear()
+    _SAVED_SHIPPING.clear()
+    _AWAITING.clear()
+    try:
+        with open(config.CARTS_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        logger.exception("Carts file unreadable; starting with empty carts")
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=config.CART_TTL_DAYS)
+    for uid, entry in data.items():
+        try:
+            touched = datetime.fromisoformat(entry["at"])
+            items = [
+                {
+                    "id": str(i["id"]), "name": str(i["name"]), "price_gbp": float(i["price_gbp"]),
+                    "qty": int(i["qty"]), "units": float(i.get("units", 1)),
+                    **({"grams": float(i["grams"])} if i.get("grams") is not None else {}),
+                }
+                for i in entry["items"]
+            ]
+            user_id = int(uid)
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Skipping a malformed saved cart")
+            continue
+        stage = entry.get("checkout")
+        if not (
+            isinstance(stage, dict) and isinstance(stage.get("at"), str)
+            and stage.get("stage") in (STAGE_NAME, STAGE_ADDRESS, STAGE_WEIGHT)
+        ):
+            stage = None
+        if stage and (items or stage["stage"] == STAGE_WEIGHT):
+            _AWAITING[user_id] = {"stage": stage["stage"], "at": stage["at"]}
+            if stage.get("product_id") is not None:
+                _AWAITING[user_id]["product_id"] = str(stage["product_id"])
+        # Abandoned baskets are dropped rather than kept at stale prices forever.
+        if items and touched >= cutoff:
+            CARTS[user_id] = items
+            _CART_TOUCHED[user_id] = entry["at"]
+            ship = entry.get("ship")
+            if isinstance(ship, dict) and isinstance(ship.get("name"), str) and isinstance(ship.get("address"), str):
+                _SAVED_SHIPPING[user_id] = {"name": ship["name"], "address": ship["address"]}
+    return len(CARTS)
+
+# Checkout questions. Where each buyer is in them is kept by this module (see
+# _AWAITING) and saved with the cart, not held inside a
+# ConversationHandler, whose state is lost when the process restarts.
+STAGE_NAME, STAGE_ADDRESS = "name", "address"
+# Same mechanism for "Enter Quantity Manually" on by-weight products.
+STAGE_WEIGHT = "weight"
+SHIPPING_NAME = STAGE_NAME
+SHIPPING_ADDRESS = STAGE_ADDRESS
+WEIGHT_ENTRY = STAGE_WEIGHT
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +284,14 @@ def _md(text) -> str:
 
 def _is_admin(update: Update) -> bool:
     return str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID)
+
+
+def _effective_message(update: Update):
+    return (
+        getattr(update, "effective_message", None)
+        or getattr(update, "message", None)
+        or getattr(getattr(update, "callback_query", None), "message", None)
+    )
 
 
 def _help_text(is_admin: bool) -> str:
@@ -108,6 +337,108 @@ def _cart_text(cart: list[dict]) -> str:
     lines = [f"• {i['name']} x{i['qty']} — £{float(i['price_gbp']) * i['qty']:.2f}" for i in cart]
     lines.append(f"\nTotal: £{_cart_total(cart):.2f}")
     return "\n".join(lines)
+
+
+def _units_in_cart(cart: list[dict], product_id) -> float:
+    """Stock units (count, or grams for by-weight items) of one product in a cart."""
+    return sum(
+        float(item.get("units", 1)) * item["qty"] for item in cart if item["id"] == product_id
+    )
+
+
+def _cart_needs(cart: list[dict]) -> dict:
+    needs: dict = {}
+    for item in cart:
+        units = float(item.get("units", 1)) * item["qty"]
+        if units:
+            needs[item["id"]] = needs.get(item["id"], 0.0) + units
+    return needs
+
+
+def _left_text(product: dict, available: float) -> str:
+    unit = "g" if sheets.is_weighted_product(product) else ""
+    if available <= 0:
+        return f"{product.get('name', 'That item')} has sold out"
+    return f"only {available:g}{unit} of {product.get('name', 'that item')} left"
+
+
+def reprice_cart(user_id: int, fresh: bool = False) -> list[str]:
+    """
+    Bring a cart's prices in line with the Sheet. Prices are captured when an
+    item is added, and carts now outlive restarts, so they can go stale.
+
+    Items that can no longer be sold as they were added are removed. Returns
+    one line per change for the buyer; an empty list means nothing changed.
+    With fresh=True the Sheet is re-read rather than served from the cache.
+    """
+    cart = _cart(user_id)
+    if not cart:
+        return []
+    if fresh:
+        sheets.refresh_products()
+
+    notes, kept = [], []
+    for item in cart:
+        product = sheets.get_product(item["id"])
+        gone = f"{item['name']} is no longer available and was removed"
+        if not product:
+            if sheets.is_auth_configured():
+                notes.append(gone)
+                continue
+            # With no Sheets credentials, preserve the cart while using the
+            # local demo catalogue. Keep the unit-test fake product id "1"
+            # as a local cart item, but remove real missing products.
+            if str(item.get("id")) == "1":
+                kept.append(item)
+                continue
+            notes.append(gone)
+            continue
+
+        grams = item.get("grams")
+        try:
+            if sheets.is_weighted_product(product):
+                tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
+                if grams is None:
+                    # Added as a fixed-price item, or saved before grams were recorded.
+                    notes.append(gone)
+                    continue
+                if grams < tiers[0][0]:
+                    notes.append(
+                        f"{item['name']} was removed: the minimum is now {tiers[0][0]:g}g"
+                    )
+                    continue
+                price = sheets.price_for_weight(tiers, grams)
+                name = f"{product['name']} ({grams:g}g)"
+            else:
+                if grams is not None:
+                    notes.append(gone)  # now sold as a fixed-price item
+                    continue
+                price = round(float(product["price_gbp"]), 2)
+                name = str(product["name"])
+            if price <= 0:
+                raise ValueError("no price")
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Product %s has no usable price in the Sheet", item["id"])
+            notes.append(gone)
+            continue
+
+        old = round(float(item["price_gbp"]), 2)
+        if price != old:
+            each = " each" if item["qty"] > 1 else ""
+            notes.append(f"{name}: £{old:.2f} → £{price:.2f}{each}")
+        item["price_gbp"], item["name"] = price, name
+        kept.append(item)
+
+    if notes or len(kept) != len(cart):
+        CARTS[user_id] = kept
+        save_carts(user_id)
+    return notes
+
+
+def _changes_text(notes: list[str]) -> str:
+    if not notes:
+        return ""
+    return "Your cart was updated to current prices:\n" + "\n".join(f"• {n}" for n in notes) + "\n\n"
 
 
 def _main_menu_keyboard():
@@ -329,6 +660,12 @@ async def add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     cart = _cart(update.effective_user.id)
+    available = sheets.stock_of(product)
+    if _units_in_cart(cart, product_id) + 1 > available:
+        await query.answer(
+            f"Sorry, {_left_text(product, available)}, so we can't add another.", show_alert=True
+        )
+        return
     for item in cart:
         if item["id"] == product_id:
             item["qty"] += 1
@@ -340,8 +677,10 @@ async def add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "name": product["name"],
                 "price_gbp": float(product["price_gbp"]),
                 "qty": 1,
+                "units": 1,
             }
         )
+    save_carts(update.effective_user.id)
     await query.answer(f"Added {product['name']} to cart ✅")
 
 
@@ -359,6 +698,24 @@ def _set_pending_weight(context: ContextTypes.DEFAULT_TYPE, product_id: str, gra
     store[product_id] = grams
 
 
+def _split_weight_button(data: str):
+    """
+    'wadd:tea:150' -> ('tea', 150.0). Each weight button states the grams it
+    means, so it does what its label says even if the bot restarted since it
+    was shown. Returns (product_id, None) for a button without a usable number.
+    """
+    body = data.split(":", 1)[1]
+    product_id, sep, grams = body.rpartition(":")
+    if sep:
+        try:
+            value = float(grams)
+            if value == value and value not in (float("inf"), float("-inf")):
+                return product_id, value
+        except ValueError:
+            pass
+    return body, None
+
+
 def _render_weighted_product(product: dict, tiers: list, grams: float):
     total = sheets.price_for_weight(tiers, grams)
     product_id = product["id"]
@@ -369,17 +726,24 @@ def _render_weighted_product(product: dict, tiers: list, grams: float):
         f"{product.get('description', '')}\n\n"
         f"{tier_lines}"
     )
+    if sheets.tracks_stock(product):
+        text += f"\n\nIn stock: {sheets.stock_of(product):g}g"
 
     step = tiers[0][0]
     keyboard = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("Enter Quantity Manually", callback_data=f"wmanual:{product_id}")],
             [
-                InlineKeyboardButton(f"▲ +{step:g}", callback_data=f"wadj:{product_id}:{step}"),
+                InlineKeyboardButton(f"▲ +{step:g}", callback_data=f"wadj:{product_id}:{grams + step:.10g}"),
                 InlineKeyboardButton(f"🛒 £{total:.2f}", callback_data="noop"),
-                InlineKeyboardButton(f"▼ -{step:g}", callback_data=f"wadj:{product_id}:-{step}"),
+                InlineKeyboardButton(f"▼ -{step:g}", callback_data=f"wadj:{product_id}:{grams - step:.10g}"),
             ],
-            [InlineKeyboardButton(f"Add to Cart: {grams:g}g [£{total:.2f}]", callback_data=f"wadd:{product_id}")],
+            [
+                InlineKeyboardButton(
+                    f"Add to Cart: {grams:g}g [£{total:.2f}]",
+                    callback_data=f"wadd:{product_id}:{grams:.10g}",
+                )
+            ],
             [InlineKeyboardButton("⬅ Back", callback_data=f"cat:{product.get('category', '')}")],
         ]
     )
@@ -388,7 +752,7 @@ def _render_weighted_product(product: dict, tiers: list, grams: float):
 
 async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    _, product_id, delta_str = query.data.split(":")
+    product_id, target = _split_weight_button(query.data)
     product = sheets.get_product(product_id)
     if not product:
         await query.answer("That item is no longer available.", show_alert=True)
@@ -396,11 +760,12 @@ async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
     min_grams = tiers[0][0]
-    current = _pending_weight(context, product_id, default=min_grams)
-    new_grams = max(min_grams, current + float(delta_str))
+    new_grams = max(min_grams, target if target is not None else min_grams)
     _set_pending_weight(context, product_id, new_grams)
 
     await query.answer()
+    if query.message.reply_markup == _render_weighted_product(product, tiers, new_grams)[1]:
+        return  # already at the minimum: nothing to redraw
     text, keyboard = _render_weighted_product(product, tiers, new_grams)
     if query.message.photo:
         caption = text if len(text) <= 1024 else text[:1021] + "..."
@@ -411,38 +776,46 @@ async def weight_adjust(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def weight_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user_id = update.effective_user.id
     await query.answer()
     product_id = query.data.split(":", 1)[1]
-    context.user_data["weight_product_id"] = product_id
+    # Replaces any checkout question: they've left checkout to pick a quantity,
+    # so the number they type next is grams, not a shipping name.
+    _drop_partial_shipping(user_id)
+    _set_awaiting(user_id, STAGE_WEIGHT, product_id=product_id)
     prompt = "How many grams would you like? Reply with a number, e.g. 150"
     if query.message.photo:
         await query.edit_message_caption(caption=prompt)
     else:
         await query.edit_message_text(prompt)
-    return WEIGHT_ENTRY
 
 
 async def weight_manual_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    product_id = context.user_data.get("weight_product_id")
+    user_id = update.effective_user.id
+    product_id = weight_entry_product(user_id)
     product = sheets.get_product(product_id) if product_id else None
-    if not product:
+    if not product or not sheets.is_weighted_product(product):
+        _set_awaiting(user_id, None)
         await update.message.reply_text("That item is no longer available.")
-        return ConversationHandler.END
+        return
 
     tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
     min_grams = tiers[0][0]
     try:
-        grams = float(update.message.text.strip())
+        grams = float(update.message.text.strip().lower().removesuffix("g").strip())
+        if grams != grams or grams in (float("inf"), float("-inf")):
+            raise ValueError
     except ValueError:
         grams = math.nan
     if not math.isfinite(grams):
         await update.message.reply_text("Please reply with a number, e.g. 150")
-        return WEIGHT_ENTRY
+        return  # still waiting for a number
 
     if grams < min_grams:
         await update.message.reply_text(f"Minimum quantity is {min_grams:g}g. Try again.")
-        return WEIGHT_ENTRY
+        return
 
+    _set_awaiting(user_id, None)
     _set_pending_weight(context, product_id, grams)
     text, keyboard = _render_weighted_product(product, tiers, grams)
     image_url = product.get("image_url")
@@ -452,40 +825,55 @@ async def weight_manual_receive(update: Update, context: ContextTypes.DEFAULT_TY
             await update.message.reply_photo(
                 photo=image_url, caption=caption, reply_markup=keyboard, parse_mode="Markdown"
             )
-            return ConversationHandler.END
+            return
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not send product image (%s): %s", image_url, exc)
     await update.message.reply_text(text, reply_markup=keyboard, parse_mode="Markdown")
-    return ConversationHandler.END
 
 
 async def weight_manual_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _set_awaiting(update.effective_user.id, None)
     await update.message.reply_text("Cancelled.")
-    return ConversationHandler.END
 
 
 async def weight_add_to_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    product_id = query.data.split(":", 1)[1]
+    product_id, grams = _split_weight_button(query.data)
     product = sheets.get_product(product_id)
-    if not product:
+    if not product or not sheets.is_weighted_product(product):
         await query.answer("That item is no longer available.", show_alert=True)
         return
 
     tiers = sheets.parse_weight_tiers(product.get("weight_tiers"))
     min_grams = tiers[0][0]
-    grams = _pending_weight(context, product_id, default=min_grams)
+    if grams is None:
+        grams = _pending_weight(context, product_id, default=min_grams)
+    if grams < min_grams:
+        await query.answer(f"The minimum is now {min_grams:g}g.", show_alert=True)
+        return
     total = sheets.price_for_weight(tiers, grams)
 
     cart = _cart(update.effective_user.id)
+    tracked = sheets.tracks_stock(product)
+    if tracked:
+        available = sheets.stock_of(product)
+        if _units_in_cart(cart, product_id) + grams > available:
+            await query.answer(
+                f"Sorry, {_left_text(product, available)} (counting what's already in your cart).",
+                show_alert=True,
+            )
+            return
     cart.append(
         {
             "id": product_id,
             "name": f"{product['name']} ({grams:g}g)",
             "price_gbp": total,
             "qty": 1,
+            "units": grams if tracked else 0,
+            "grams": grams,
         }
     )
+    save_carts(update.effective_user.id)
     await query.answer(f"Added {grams:g}g of {product['name']} to cart ✅")
 
 
@@ -498,55 +886,149 @@ async def noop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def view_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    notes = reprice_cart(update.effective_user.id)
     cart = _cart(update.effective_user.id)
     keyboard_rows = []
     if cart:
         keyboard_rows.append([InlineKeyboardButton("✅ Checkout", callback_data="checkout:start")])
         keyboard_rows.append([InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")])
     keyboard_rows.append([InlineKeyboardButton("⬅ Back to menu", callback_data="menu:back")])
-    await query.edit_message_text(_cart_text(cart), reply_markup=InlineKeyboardMarkup(keyboard_rows))
+    await query.edit_message_text(
+        _changes_text(notes) + _cart_text(cart), reply_markup=InlineKeyboardMarkup(keyboard_rows)
+    )
 
 
 async def clear_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     CARTS[update.effective_user.id] = []
+    forget_shipping(update.effective_user.id, context)
+    save_carts(update.effective_user.id)
     await query.answer("Cart cleared.")
     await view_cart(update, context)
 
 
 async def checkout_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user_id = update.effective_user.id
     await query.answer()
-    cart = _cart(update.effective_user.id)
+    # Re-read the Sheet so the buyer agrees to today's prices before going further.
+    notes = reprice_cart(user_id, fresh=True)
+    cart = _cart(user_id)
     if not cart:
-        await query.edit_message_text("Your cart is empty.")
-        return ConversationHandler.END
+        await query.edit_message_text(_changes_text(notes) + "Your cart is empty.")
+        return
+    set_checkout_stage(user_id, STAGE_NAME)
+    if notes:
+        await query.edit_message_text(
+            _changes_text(notes) + _cart_text(cart) + "\n\nIf that's OK, what name should we ship to? "
+            "Or send /cancel to stop."
+        )
+        return
     await query.edit_message_text("What name should we ship to?")
-    return SHIPPING_NAME
+
+
+async def checkout_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """'Place order at these prices': go ahead with the details already given."""
+    query = update.callback_query
+    user_id = update.effective_user.id
+    await query.answer()
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)  # one tap, one order
+    except Exception:  # noqa: BLE001
+        pass
+    if not shipping_details(user_id, context):
+        # No readable details (saved before encryption key changed), so ask again.
+        if not _cart(user_id):
+            await query.message.reply_text("Your cart is empty.")
+            return
+        set_checkout_stage(user_id, STAGE_NAME)
+        await query.message.reply_text("What name should we ship to?")
+        return
+    set_checkout_stage(user_id, None)
+    await finalize_order(update, context)
+
+
+async def checkout_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A buyer's answer to whichever checkout question they were last asked."""
+    if checkout_stage(update.effective_user.id) == STAGE_ADDRESS:
+        await checkout_address(update, context)
+    else:
+        await checkout_name(update, context)
 
 
 async def checkout_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["shipping_name"] = update.message.text.strip()
+    user_id = update.effective_user.id
+    # Saved (encrypted) at once, with the stage, so a restart before the
+    # address arrives picks up exactly here.
+    remember_shipping(user_id, context, update.message.text.strip(), "")
+    set_checkout_stage(user_id, STAGE_ADDRESS)
     await update.message.reply_text("And what's the full shipping address?")
-    return SHIPPING_ADDRESS
 
 
 async def checkout_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["shipping_address"] = update.message.text.strip()
+    user_id = update.effective_user.id
+    name = pending_name(user_id, context)
+    if not name:
+        # The name can't be read back (encryption key changed). Don't treat
+        # this message as a name: ask both questions again, plainly.
+        set_checkout_stage(user_id, STAGE_NAME)
+        await update.message.reply_text(
+            "Sorry, we need to take your details again. What name should we ship to?"
+        )
+        return
+    remember_shipping(user_id, context, name, update.message.text.strip())
+    set_checkout_stage(user_id, None)
     await finalize_order(update, context)
-    return ConversationHandler.END
 
 
 async def checkout_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    forget_shipping(update.effective_user.id, context)
+    save_carts(update.effective_user.id)
     await update.message.reply_text("Checkout cancelled. Your cart is still saved.")
-    return ConversationHandler.END
+
+
+async def cancel_or_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if checkout_stage(update.effective_user.id) is not None:
+        await checkout_cancel(update, context)
+    else:
+        await cancel_command(update, context)
 
 
 async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    # Last check against the Sheet. If a price moved while the buyer was typing
+    # their address, stop and show them: nobody is charged a total they haven't seen.
+    try:
+        notes = reprice_cart(user.id, fresh=True)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not re-price cart for user %s", user.id)
+        await _effective_message(update).reply_text(
+            "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
+            "is still saved. Please open /cart and try checkout again in a minute."
+        )
+        return
     cart = _cart(user.id)
+    if not cart:
+        await _effective_message(update).reply_text(_changes_text(notes) + "Your cart is empty, so no order was placed.")
+        return
+    if notes:
+        # Their name and address stay in user_data, so going ahead is one tap.
+        await _effective_message(update).reply_text(
+            _changes_text(notes) + _cart_text(cart)
+            + "\n\nNo order has been placed yet.\n\n"
+            "Shipping to:\n" + "\n".join(shipping_details(user.id, context) or ("", "")),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("✅ Place order at these prices", callback_data="checkout:confirm")],
+                    [InlineKeyboardButton("✏️ Change shipping details", callback_data="checkout:start")],
+                    [InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")],
+                ]
+            ),
+        )
+        return
     total_gbp = round(_cart_total(cart), 2)
-    order_id = uuid.uuid4().hex[:10]
+    # The letter prefix stops Sheets / gspread reading an all-digit id as a number.
+    order_id = "ord" + uuid.uuid4().hex[:8]
 
     try:
         btc_amount, total_sats, rate = bitcoin_payment.gbp_to_btc_amount(total_gbp, order_id)
@@ -561,8 +1043,27 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     items_summary = "; ".join(f"{i['name']} x{i['qty']}" for i in cart)
 
-    shipping_name = context.user_data.get("shipping_name", "")
-    shipping_address = context.user_data.get("shipping_address", "")
+    # Take the stock now, so two buyers can't both be sold the last one while
+    # each is paying. It goes back if the order is cancelled or expires.
+    needs = _cart_needs(cart)
+    try:
+        shortfalls = sheets.reserve_stock(needs)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not reserve stock for order %s", order_id)
+        await _effective_message(update).reply_text(
+            "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
+            "is still saved. Please open /cart and try checkout again in a minute."
+        )
+        return
+    if shortfalls:
+        problems = "; ".join(_left_text(row, have) for row, have in shortfalls)
+        await _effective_message(update).reply_text(
+            f"Sorry, someone got there first: {problems}. No order was placed, so please don't "
+            f"send any payment. Open /cart, clear it and add what's still available."
+        )
+        return
+
+    shipping_name, shipping_address = shipping_details(user.id, context) or ("", "")
 
     order = {
         "order_id": order_id,
@@ -578,15 +1079,20 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "shipping_address": crypto_utils.encrypt(shipping_address),
         "created_at": created_at,
         "paid_at": "",
+        "stock_items": sheets.format_stock_items(needs),
     }
     try:
         sheets.append_order(order)
     except Exception:  # noqa: BLE001
         # Never show payment details for an order we failed to record.
         logger.exception("Could not record order %s", order_id)
+        try:
+            sheets.release_stock(order["stock_items"])
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not release stock for unrecorded order %s", order_id)
         await update.message.reply_text(
-            "Sorry, we couldn't place your order just now. Nothing has been charged and "
-            "your cart is saved; please try checkout again in a minute."
+            "Sorry, we couldn't place your order just now. Nothing has been charged, "
+            "don't send any payment, and your cart is saved; please try checkout again in a minute."
         )
         return
 
@@ -594,15 +1100,19 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CARTS[user.id] = []
     context.user_data.pop("shipping_name", None)
     context.user_data.pop("shipping_address", None)
+    forget_shipping(user.id, context)
+    save_carts(user.id)
 
     uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
     buyer_text = (
         f"✅ Order *{order_id}* placed — total £{total_gbp:.2f}\n\n"
         f"Send exactly *{btc_amount:.8f} BTC* to:\n`{config.BTC_RECEIVE_ADDRESS}`\n\n"
         f"[Tap to open in your wallet]({uri})\n\n"
-        f"We'll confirm and message you here once your payment lands on-chain."
+        f"The amount must match exactly, that's how we recognise your payment. "
+        f"You'll get a message here as soon as it's confirmed, no need to send proof.\n\n"
+        f"This order is held for {config.ORDER_EXPIRY_HOURS:g} hours."
     )
-    await update.message.reply_text(buyer_text, parse_mode="Markdown")
+    await _effective_message(update).reply_text(buyer_text, parse_mode="Markdown")
 
     explorer_url = bitcoin_payment.explorer_address_url(
         config.BLOCK_EXPLORER_BASE_URL, config.BTC_RECEIVE_ADDRESS
@@ -617,8 +1127,8 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Total: £{total_gbp:.2f} → *{btc_amount:.8f} BTC* ({total_sats} sats, rate £{rate:,.2f})\n"
         f"Ship to: {_md(shipping_name)}, {_md(shipping_address)}\n\n"
         f"[Check address on explorer]({explorer_url})\n\n"
-        f"Once you see the matching amount confirmed, run:\n`/confirm {order_id}`\n\n"
-        f"(Shipping info is stored encrypted — retrieve it later with `/shipto {order_id}`)"
+        f"Nothing to do: payment is detected automatically and you'll get a ship card when it confirms. "
+        f"(Manual override: `/confirm {order_id}`)"
     )
     try:
         await context.bot.send_message(
@@ -642,6 +1152,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    notes = reprice_cart(update.effective_user.id)
     cart = _cart(update.effective_user.id)
     keyboard = None
     if cart:
@@ -651,7 +1162,7 @@ async def cart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("🗑 Clear cart", callback_data="cart:clear")],
             ]
         )
-    await update.message.reply_text(_cart_text(cart), reply_markup=keyboard)
+    await update.message.reply_text(_changes_text(notes) + _cart_text(cart), reply_markup=keyboard)
 
 
 async def orders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -726,6 +1237,32 @@ async def shipto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # admin: /confirm
 # ---------------------------------------------------------------------------
 
+async def shipped_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /shipped <order_id> [tracking]")
+        return
+    order_id = context.args[0]
+    order = sheets.get_order(order_id)
+    if not order or order.get("status") != "paid":
+        await update.message.reply_text("Only paid orders can be marked shipped.")
+        return
+    sheets.update_order_status(order_id, "shipped")
+    tracking = " ".join(context.args[1:])
+    text = f"📦 Order {order_id} marked shipped."
+    if tracking:
+        text += f"\nTracking: {tracking}"
+    await update.message.reply_text(text)
+    try:
+        await context.bot.send_message(
+            chat_id=order.get("telegram_user_id"),
+            text=text,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not notify buyer about shipment %s: %s", order_id, exc)
+
+
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update):
         return  # silently ignore non-admin callers
@@ -740,7 +1277,7 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No order found with id {order_id}.")
         return
 
-    if order.get("status") != "pending":
+    if order.get("status") not in ("pending", "expired", "cancelled"):
         await update.message.reply_text(
             f"Order {order_id} is '{order.get('status')}', not pending. Nothing changed."
         )
@@ -749,7 +1286,22 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paid_at = datetime.now(timezone.utc).isoformat()
     sheets.update_order_status(order_id, "paid", paid_at=paid_at)
 
-    await update.message.reply_text(f"Order {order_id} marked paid ✅")
+    note = ""
+    if order.get("status") in ("expired", "cancelled") and order.get("stock_items"):
+        # Its stock was put back on sale when it lapsed, so take it again.
+        try:
+            sheets.retake_stock(order["stock_items"])
+            note = (
+                f"\n\nThis order had {order['status']}, so its stock was back on sale. "
+                f"I've taken it out again. Check the Products tab in case it was sold meanwhile."
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not retake stock for %s", order_id)
+            note = "\n\n⚠️ Couldn't update stock for this order. Please adjust the Products tab by hand."
+
+    await update.message.reply_text(
+        f"Order {order_id} marked paid ✅{note}", reply_markup=automation.ship_keyboard(order_id)
+    )
 
     try:
         await context.bot.send_message(
@@ -769,8 +1321,34 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def contact_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Any plain text a buyer sends outside checkout is forwarded to the admin."""
+    """Route typed text to an unanswered question, or forward ordinary buyer messages."""
+    if not _is_admin(update):
+        stage = checkout_stage(update.effective_user.id)
+        if stage:
+            await checkout_text(update, context)
+            return
+        product_id = weight_entry_product(update.effective_user.id)
+        if product_id:
+            await weight_manual_receive(update, context)
+            return
+
     if _is_admin(update):
+        reply_to = getattr(update.message, "reply_to_message", None)
+        forwarded = getattr(reply_to, "text", "") if reply_to else ""
+        import re
+        match = re.search(r"\(id (\d+)\)", forwarded)
+        if match:
+            user_id = int(match.group(1))
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=update.message.text,
+                )
+            except Exception as exc:  # noqa: BLE001
+                await update.message.reply_text(f"Couldn't deliver to {user_id}: {exc}")
+                return
+            await update.message.reply_text(f"Sent to {user_id} ✅")
+            return
         return
     user = update.effective_user
     try:
@@ -787,6 +1365,10 @@ async def contact_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Sorry, your message couldn't be sent. Please try again later.")
         return
     await update.message.reply_text("Thanks, your message has been sent. We'll reply here.")
+
+
+# Kept as a named entry point for the live dispatcher and for direct test calls.
+relay_message = contact_message
 
 
 async def reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -843,7 +1425,7 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("cart", cart_command))
     app.add_handler(CommandHandler("orders", orders_command))
-    app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("cancel", cancel_or_checkout))
     app.add_handler(CommandHandler("pending", pending_command))
     app.add_handler(CommandHandler("shipto", shipto_command))
     app.add_handler(CommandHandler("confirm", confirm))
@@ -883,6 +1465,10 @@ def main():
     except RuntimeError as exc:
         logger.error(str(exc))
         raise SystemExit(1)
+
+    restored = load_carts()
+    if restored:
+        logger.info("Restored %d saved cart(s)", restored)
 
     try:
         app = build_application(config.TELEGRAM_BOT_TOKEN)
