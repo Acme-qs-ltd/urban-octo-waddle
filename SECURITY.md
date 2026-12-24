@@ -1,21 +1,11 @@
 # Security Policy
 
-## Supported Versions
+Author: Tommy Renyard
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+## Reporting a vulnerability
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+Please do not open a public issue. Contact the repository owner directly through GitHub and include steps to reproduce. Expect an acknowledgement within five working days.
 
-## Reporting a Vulnerability
+## Secrets
 
-Use this section to tell people how to report a vulnerability.
-
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Credentials live only in `.env` and the Google key file next to `bot.py`, both excluded by `.gitignore`. If a secret is ever committed, treat it as compromised: revoke and reissue it first, then remove it from the repository. Deleting the file in a later commit does not remove it from git history.

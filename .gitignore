@@ -1,31 +1,22 @@
-# Build and Release Folders
-bin-debug/
-bin-release/
-[Oo]bj/
-[Bb]in/
-
-# Other files and folders
-.settings/
-
-# Executables
-*.swf
-*.air
-*.ipa
-*.apk
-
-# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
-# should NOT be excluded as they contain compiler settings and other important
-# information for Eclipse / Flash Builder.
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+service_account*.json
+client_secret*.json
+authorized_user.json
+*.pem
+*.key
 
 # Python
 __pycache__/
-*.pyc
-.pytest_cache/
+*.py[cod]
 .venv/
+venv/
+.pytest_cache/
+*.egg-info/
 
-# Bot runtime state and Google OAuth token
-bot_state.json
-bot_state.json.tmp
-carts.json
-carts.json.tmp
-authorized_user.json
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/

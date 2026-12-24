@@ -1,7 +1,7 @@
 """
 Google Sheets data layer.
 
-Expected spreadsheet structure (create manually — see README):
+Expected spreadsheet structure (create manually, see README):
 
 Products tab (header row):
     id, name, description, price_gbp, category, image_url, stock, weight_tiers
@@ -21,7 +21,6 @@ Orders tab (header row, bot writes here — create it empty):
     Use the bot's /shipto <order_id> command to decrypt and view them.
 """
 
-import json
 import logging
 import os
 import time
@@ -35,8 +34,15 @@ logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
+# Every menu tap reads the Products tab. Caching it briefly keeps the bot well
+# inside the Sheets API read quota (60 reads/min/user) when several buyers are
+# browsing at once. Stock edits in the Sheet show up within this many seconds.
+PRODUCTS_CACHE_SECONDS = 60
+
 _client = None
 _sheet = None
+_products_cache: list[dict] | None = None
+_products_cache_at = 0.0
 
 _FALLBACK_PRODUCTS = [
     {
@@ -66,22 +72,25 @@ class GoogleAuthNotConfigured(RuntimeError):
     """Raised when neither a service account key nor OAuth client file is set up."""
 
 
+def is_auth_configured() -> bool:
+    sa_file = config.GOOGLE_SERVICE_ACCOUNT_FILE
+    oauth_client_file = config.GOOGLE_OAUTH_CLIENT_FILE
+    return bool(
+        (sa_file and os.path.exists(sa_file))
+        or (oauth_client_file and os.path.exists(oauth_client_file))
+    )
+
+
 def check_auth_configured():
     """
     Call this at startup so a missing Google auth setup fails fast with a clear
     message, instead of surfacing as a confusing error the first time a buyer
     browses the menu.
     """
-    if config.GOOGLE_SERVICE_ACCOUNT_JSON:
-        return
-
     sa_file = config.GOOGLE_SERVICE_ACCOUNT_FILE
     oauth_client_file = config.GOOGLE_OAUTH_CLIENT_FILE
 
-    has_service_account = bool(sa_file and os.path.exists(sa_file))
-    has_oauth_client = bool(oauth_client_file and os.path.exists(oauth_client_file))
-
-    if not has_service_account and not has_oauth_client:
+    if not is_auth_configured():
         raise GoogleAuthNotConfigured(
             "No Google Sheets credentials found.\n\n"
             f"Looked for a service account key at '{sa_file}' — not found.\n"
@@ -103,11 +112,6 @@ def _authorize():
     """
     check_auth_configured()
 
-    # Hosted deployments: the key's JSON pasted into a secret, no file needed.
-    if config.GOOGLE_SERVICE_ACCOUNT_JSON:
-        info = json.loads(config.GOOGLE_SERVICE_ACCOUNT_JSON)
-        return gspread.authorize(Credentials.from_service_account_info(info, scopes=SCOPES))
-
     sa_file = config.GOOGLE_SERVICE_ACCOUNT_FILE
     if sa_file and os.path.exists(sa_file):
         creds = Credentials.from_service_account_file(sa_file, scopes=SCOPES)
@@ -123,14 +127,7 @@ ORDER_HEADERS = [
     "order_id", "telegram_user_id", "telegram_username", "items",
     "total_gbp", "btc_amount", "btc_address", "status",
     "shipping_name", "shipping_address", "created_at", "paid_at",
-    # What the order took out of stock, as "product_id:units;...", so it can be
-    # put back if the order is cancelled or expires. Added to the Sheet's
-    # header row automatically the first time an order is written.
-    "stock_items",
 ]
-
-
-_orders_header_checked = False
 
 
 def _get_sheet():
@@ -149,36 +146,40 @@ def _orders_ws():
     return _get_sheet().worksheet("Orders")
 
 
-# Products are read on almost every button press. Cache them briefly so a busy
-# shop doesn't hit the Sheets API quota (60 reads/min) and so menus stay fast.
-PRODUCTS_CACHE_SECONDS = 60
-_products_cache = {"at": 0.0, "rows": None}
-
-
 def _get_products_rows():
+    """
+    Products from the Sheet, cached for PRODUCTS_CACHE_SECONDS.
+
+    The sample catalogue is only used when no Google credentials exist at all
+    (local demo mode). If credentials exist but the Sheet can't be read, buyers
+    see an empty shop rather than placeholder items they could pay for.
+    """
+    global _products_cache, _products_cache_at
+
+    if not is_auth_configured():
+        return list(_FALLBACK_PRODUCTS)
+
     now = time.monotonic()
-    if _products_cache["rows"] is not None and now - _products_cache["at"] < PRODUCTS_CACHE_SECONDS:
-        return _products_cache["rows"]
+    if _products_cache is not None and now - _products_cache_at < PRODUCTS_CACHE_SECONDS:
+        return _products_cache
+
     try:
         rows = _products_ws().get_all_records()
-    except Exception:
-        logger.exception("Could not read Products tab")
-        # Serve the last good copy if we have one; only fall back to the
-        # sample catalog when Sheets has never worked in this run.
-        if _products_cache["rows"] is not None:
-            return _products_cache["rows"]
-        return list(_FALLBACK_PRODUCTS)
-    _products_cache.update(at=now, rows=rows)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not read the Products tab")
+        # Serve the last good copy if there is one; otherwise show nothing.
+        return _products_cache or []
+
+    _products_cache, _products_cache_at = rows, now
     return rows
 
 
-def refresh_products():
-    """Forget the cached Products tab so the next read comes from the Sheet."""
-    _products_cache["at"] = float("-inf")
-
-
 def _get_orders_rows():
-    return _orders_ws().get_all_records()
+    try:
+        return _orders_ws().get_all_records()
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not read the Orders tab")
+        return []
 
 
 def _to_int(value, default=0):
@@ -188,35 +189,12 @@ def _to_int(value, default=0):
         return default
 
 
-def stock_of(product: dict) -> float:
-    """Units in stock: a count for normal items, grams for by-weight items."""
-    try:
-        return float(product.get("stock") or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def tracks_stock(product: dict) -> bool:
-    """False only for by-weight items when their stock column isn't in grams."""
-    return config.WEIGHTED_STOCK_IN_GRAMS or not is_weighted_product(product)
-
-
-def is_available(product: dict) -> bool:
-    stock = stock_of(product)
-    if stock <= 0:
-        return False
-    if is_weighted_product(product) and config.WEIGHTED_STOCK_IN_GRAMS:
-        # Less than the smallest sellable amount is as good as sold out.
-        return stock >= parse_weight_tiers(product.get("weight_tiers"))[0][0]
-    return True
-
-
 def get_products(category=None):
     """Return in-stock products, optionally filtered by category."""
     rows = _get_products_rows()
     products = []
     for r in rows:
-        if not is_available(r):
+        if _to_int(r.get("stock")) <= 0:
             continue
         if category and r.get("category") != category:
             continue
@@ -230,7 +208,7 @@ def get_categories():
     seen = []
     for r in rows:
         cat = r.get("category")
-        if is_available(r) and cat and cat not in seen:
+        if _to_int(r.get("stock")) > 0 and cat and cat not in seen:
             seen.append(cat)
     return seen
 
@@ -283,19 +261,18 @@ def price_for_weight(tiers, grams):
 
 
 def append_order(order: dict):
-    """Write a new row to the Orders tab. `order` keys should match ORDER_HEADERS."""
+    """
+    Write a new row to the Orders tab. `order` keys should match ORDER_HEADERS.
+
+    Raises on failure: the caller must not show payment instructions for an
+    order that was never recorded.
+
+    RAW stops Sheets reinterpreting values. With USER_ENTERED an order id such
+    as "0123456789" or "12e4567890" was turned into a number, after which
+    /confirm and /cancel could no longer find the order.
+    """
     row = [order.get(h, "") for h in ORDER_HEADERS]
-    ws = _orders_ws()
-    global _orders_header_checked
-    if not _orders_header_checked:
-        header = ws.row_values(1)
-        if len(header) < len(ORDER_HEADERS):
-            ws.update_cell(1, len(ORDER_HEADERS), ORDER_HEADERS[-1])
-        _orders_header_checked = True
-    # RAW keeps ids and BTC amounts exactly as written (USER_ENTERED lets Sheets
-    # reinterpret them). Errors propagate: the caller must not tell a buyer to
-    # pay for an order that was never recorded.
-    ws.append_row(row, value_input_option="RAW")
+    _orders_ws().append_row(row, value_input_option="RAW")
 
 
 def get_all_orders():
@@ -308,114 +285,6 @@ def get_orders_by_user(user_id):
 
 def get_pending_orders():
     return [o for o in get_all_orders() if o.get("status") == "pending"]
-
-
-def get_low_stock_products(threshold):
-    """Fixed-price items at or below `threshold`; by-weight items with fewer
-    than five minimum-size portions left."""
-    low = []
-    for r in _get_products_rows():
-        if is_weighted_product(r):
-            if config.WEIGHTED_STOCK_IN_GRAMS:
-                min_grams = parse_weight_tiers(r.get("weight_tiers"))[0][0]
-                if stock_of(r) < 5 * min_grams:
-                    low.append(r)
-        elif stock_of(r) <= threshold:
-            low.append(r)
-    return low
-
-
-# ---------------------------------------------------------------------------
-# stock
-# ---------------------------------------------------------------------------
-
-def format_stock_items(needs: dict) -> str:
-    return ";".join(f"{pid}:{units:g}" for pid, units in needs.items() if units)
-
-
-def parse_stock_items(text) -> dict:
-    needs = {}
-    for chunk in str(text or "").split(";"):
-        pid, sep, units = chunk.strip().rpartition(":")
-        if not sep:
-            continue
-        try:
-            needs[pid] = needs.get(pid, 0.0) + float(units)
-        except ValueError:
-            continue
-    return needs
-
-
-def plan_stock_change(rows: list, deltas: dict, strict: bool):
-    """
-    Work out new stock levels without touching the Sheet.
-
-    `deltas` maps product id to a change in units (negative to take stock).
-    Returns (shortfalls, new_levels). With strict=True, any product that can't
-    cover its change is listed in shortfalls as (row, available) and nothing
-    should be written. With strict=False levels are simply floored at zero.
-    """
-    by_id = {str(r.get("id")): r for r in rows}
-    shortfalls, new_levels = [], {}
-    for pid, delta in deltas.items():
-        row = by_id.get(str(pid))
-        if row is None:
-            if strict and delta < 0:
-                shortfalls.append(({"id": pid, "name": str(pid)}, 0.0))
-            continue
-        have = stock_of(row)
-        if strict and have + delta < -1e-9:
-            shortfalls.append((row, have))
-            continue
-        level = max(0.0, round(have + delta, 3))
-        new_levels[str(pid)] = int(level) if level == int(level) else level
-    return shortfalls, new_levels
-
-
-def adjust_stock(deltas: dict, strict: bool = True) -> list:
-    """
-    Apply `deltas` to the Products tab in one write. Reads the Sheet fresh
-    (not the cache) so the check is against the true level.
-    Returns shortfalls; an empty list means the change was applied.
-    """
-    deltas = {pid: d for pid, d in deltas.items() if d}
-    if not deltas:
-        return []
-    ws = _products_ws()
-    values = ws.get_all_values()
-    header = values[0]
-    id_col, stock_col = header.index("id"), header.index("stock")
-    rows, row_numbers = [], {}
-    for number, line in enumerate(values[1:], start=2):
-        line = line + [""] * (len(header) - len(line))
-        rows.append({"id": line[id_col], "stock": line[stock_col], "name": line[header.index("name")]})
-        row_numbers.setdefault(str(line[id_col]), number)
-
-    shortfalls, new_levels = plan_stock_change(rows, deltas, strict)
-    if shortfalls:
-        return shortfalls
-    if new_levels:
-        ws.batch_update([
-            {"range": gspread.utils.rowcol_to_a1(row_numbers[pid], stock_col + 1), "values": [[level]]}
-            for pid, level in new_levels.items()
-        ])
-    _products_cache["rows"] = None  # menus must show the new levels straight away
-    return []
-
-
-def reserve_stock(needs: dict) -> list:
-    """Take stock for a new order. Returns shortfalls; empty means reserved."""
-    return adjust_stock({pid: -units for pid, units in needs.items()}, strict=True)
-
-
-def release_stock(stock_items) -> None:
-    """Put an order's stock back (cancelled or expired)."""
-    adjust_stock(parse_stock_items(stock_items), strict=False)
-
-
-def retake_stock(stock_items) -> None:
-    """Take stock again for an order revived after its stock was released."""
-    adjust_stock({pid: -u for pid, u in parse_stock_items(stock_items).items()}, strict=False)
 
 
 def cancel_order(order_id, user_id):
@@ -432,10 +301,6 @@ def cancel_order(order_id, user_id):
     if order.get("status") != "pending":
         return False, "not_pending"
     update_order_status(order_id, "cancelled")
-    try:
-        release_stock(order.get("stock_items"))
-    except Exception:  # noqa: BLE001
-        logger.exception("Could not return stock for cancelled order %s", order_id)
     return True, "ok"
 
 
