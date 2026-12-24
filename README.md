@@ -1,5 +1,7 @@
 # urban-octo-waddle
 
+Author: Tommy Renyard
+
 A Telegram shop bot. Products live in a Google Sheet, buyers pay in Bitcoin,
 and the bot runs the shop on its own. The owner's job is packing parcels.
 
@@ -103,13 +105,22 @@ bot cannot hear a "start" message. For day-to-day closing, use Pause.
    - `Products`: `id, name, description, price_gbp, category, image_url, stock, weight_tiers`
    - `Orders`: `order_id, telegram_user_id, telegram_username, items, total_gbp, btc_amount, btc_address, status, shipping_name, shipping_address, created_at, paid_at, stock_items`
 2. Share the Sheet (Editor) with the service account's email.
-3. Copy `.env.example` to `.env` and fill it in.
+3. Copy `.env.example` to `.env` and fill it in. For a brand-new shop, generate
+   the encryption key with
+   `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+   For an existing shop keep the key you have, or old addresses become unreadable.
+   Save the service account's JSON key next to `bot.py` under the name in
+   `GOOGLE_SERVICE_ACCOUNT_FILE`. If your organisation blocks service account
+   keys, save a Desktop OAuth client as `client_secret.json` instead; the bot
+   opens a browser to sign in on first run.
 4. `pip install -r requirements.txt`
 5. `python preflight.py` checks every setting against Telegram, Google and the
    blockchain, changes nothing, and tells you what to fix.
 6. `python bot.py`
 
-The bot messages you "Shop bot is online" when it starts.
+The bot messages you "Shop bot is online" when it starts. Only one copy can
+run at a time; it refuses to start a second. Without Google credentials it
+runs in demo mode with two sample products, and orders cannot be recorded.
 
 ## Keeping it on 24/7
 
@@ -126,41 +137,6 @@ Set the `.env` values as the host's secrets rather than committing them.
     python simulate.py        # a full day, printed message by message
     python -m pytest tests    # the same flows as checks
 
-## Known limits
-
-- Edit stock in the Sheet whenever you like; the bot reads the live figure at checkout.
-- One receive address is reused for every order.
-Author: Tommy Renyard
-
-A Telegram shop bot. Buyers browse a catalogue held in Google Sheets, build a cart (fixed-price or per-gram items), and pay in Bitcoin to a single address. Each order gets a unique satoshi amount so payments can be matched on-chain. Shipping names and addresses are encrypted before they reach the Sheet.
-
-## Setup
-
-1. Install Python 3.10 or later.
-2. Install dependencies:
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. Copy `.env.example` to `.env` and fill in every value. Generate the encryption key with:
-
-   ```bash
-   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-   ```
-
-4. Create a Google Cloud service account, download its JSON key, save it next to `bot.py` under the name set in `GOOGLE_SERVICE_ACCOUNT_FILE`, and share the Sheet with the service account's email as an Editor. If your organisation blocks service account keys, save a Desktop OAuth client as `client_secret.json` instead; the bot opens a browser to sign in on first run.
-5. Run it:
-
-   ```bash
-   python bot.py
-   ```
-
-   You should see `Bot starting (polling)...`. Leave it running; on a server use a process manager (systemd, tmux, or a Windows scheduled task) so it survives closing the terminal. Only one copy can poll Telegram at a time; the bot refuses to start a second.
-6. Open Telegram, find your bot, send `/start`.
-
-Without any Google credentials the bot runs in demo mode with two sample products, useful for testing the menus. Orders cannot be recorded in demo mode.
-
 ## Google Sheet layout
 
 **Products** tab, header row:
@@ -171,7 +147,7 @@ Leave `weight_tiers` blank for fixed-price items. For per-gram items, list `gram
 
 **Orders** tab, header row (the bot fills this in):
 
-`order_id, telegram_user_id, telegram_username, items, total_gbp, btc_amount, btc_address, status, shipping_name, shipping_address, created_at, paid_at`
+`order_id, telegram_user_id, telegram_username, items, total_gbp, btc_amount, btc_address, status, shipping_name, shipping_address, created_at, paid_at, stock_items`
 
 ## Commands
 
@@ -236,4 +212,5 @@ Tests run offline; they never touch Telegram, Google or the network. CI runs the
 
 ## Known limits
 
-Carts are held in memory and are lost on restart. Prices use CoinGecko's live rate at checkout. Sheets calls block the bot briefly, which is fine for a small shop but would need reworking at volume.
+- Edit stock in the Sheet whenever you like; the bot reads the live figure at checkout.
+- One receive address is reused for every order.
