@@ -70,3 +70,24 @@ def test_append_order_writes_raw_and_raises_on_failure(monkeypatch):
     monkeypatch.setattr(sheets, "_orders_ws", lambda: BrokenWS())
     with pytest.raises(RuntimeError):
         sheets.append_order({"order_id": "x"})
+
+
+def test_refresh_forces_a_reread_even_just_after_the_machine_booted(monkeypatch):
+    """time.monotonic() counts from boot, so 'reset the cache time to 0' is not 'expired'."""
+    reads = []
+
+    class Products:
+        def get_all_records(self):
+            reads.append(1)
+            return [{"id": "tee", "price_gbp": str(len(reads))}]
+
+    class Sheet:
+        def worksheet(self, name):
+            return Products()
+
+    monkeypatch.setattr(sheets.time, "monotonic", lambda: 12.0)   # 12 seconds after boot
+    monkeypatch.setattr(sheets, "_get_sheet", Sheet)
+    assert sheets.get_product("tee")["price_gbp"] == "1"
+    assert sheets.get_product("tee")["price_gbp"] == "1"          # cached
+    sheets.refresh_products()
+    assert sheets.get_product("tee")["price_gbp"] == "2"

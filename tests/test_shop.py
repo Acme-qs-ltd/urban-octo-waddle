@@ -1196,3 +1196,93 @@ def test_checkout_and_weight_entry_do_not_steal_each_others_answers():
     assert types_weight(w, 101, "150") and w.orders == []
     tap_checkout(w)                            # back to checkout: weight question is replaced
     assert bot.weight_entry_product(101) is None and bot.checkout_stage(101) == bot.STAGE_NAME
+
+
+# ---------------------------------------------------------------------------
+# pausing and resuming the shop from the chat
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+import shop_status  # noqa: E402
+
+
+@pytest.fixture
+def shop_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(simulate.config, "SHOP_STATUS_FILE", str(tmp_path / "shop_status.json"))
+    return tmp_path / "shop_status.json"
+
+
+def test_shop_is_open_until_paused_and_the_choice_survives_a_restart(shop_file):
+    assert shop_status.is_open()                       # no file yet: open
+    shop_status.set_open(False, "Back on Monday.")
+    assert not shop_status.is_open() and "Back on Monday." in shop_status.closed_text()
+    assert json.loads(shop_file.read_text())["open"] is False   # on disk, not in memory
+    shop_status.set_open(True)
+    assert shop_status.is_open() and shop_status.read()["note"] == ""
+    shop_file.write_text("not json")                   # a damaged file must not close the shop
+    assert shop_status.is_open()
+
+
+def test_live_dispatch_pause_turns_buyers_away_and_resume_lets_them_back(monkeypatch, shop_file):
+    w = fresh_world()
+    clean_carts()
+    live = LiveBot(monkeypatch)
+    live.tap(101, "add:tee")
+    live.tap(101, "checkout:start")                    # buyer is mid-checkout when the owner pauses
+    assert bot.checkout_stage(101) == bot.STAGE_NAME
+
+    live.text(101, "/pause")                           # a buyer cannot pause the shop
+    assert shop_status.is_open()
+    live.text(ADMIN, "/pause Back on Monday.")
+    assert not shop_status.is_open() and "PAUSED" in live.to(ADMIN)[-1]
+
+    live.text(101, "Alice Smith")                      # not taken as a name, not forwarded
+    assert "isn't taking new orders" in live.to(101)[-1] and "Back on Monday." in live.to(101)[-1]
+    assert "cart is saved" in live.to(101)[-1]
+    assert bot.checkout_stage(101) is None and w.orders == [] and bot.CARTS[101]
+    before = len(bot.CARTS[101])
+    live.tap(101, "add:tee")
+    live.tap(101, "checkout:start")
+    assert len(bot.CARTS[101]) == before and w.orders == []
+    live.text(101, "/start")
+    assert "isn't taking new orders" in live.to(101)[-1]
+
+    live.text(101, "Is my last order on its way?")     # contacting the shop still works
+    assert "Is my last order on its way?" in live.to(ADMIN)[-1]
+    live.text(101, "/orders")
+    assert "isn't taking new orders" not in live.to(101)[-1]
+    live.stop()
+
+    again = LiveBot(monkeypatch)                       # still paused after a restart
+    assert not shop_status.is_open()
+    again.tap(ADMIN, "shop:resume")
+    assert shop_status.is_open() and "OPEN" in again.to(ADMIN)[-1]
+    again.tap(101, "checkout:start")                   # cart was kept; checkout starts afresh
+    again.text(101, "Alice Smith")
+    again.text(101, "1 High St, Leeds")
+    assert len(w.orders) == 1
+    again.stop()
+
+
+def test_live_dispatch_owner_can_still_test_the_shop_while_paused(monkeypatch, shop_file):
+    fresh_world()
+    clean_carts()
+    live = LiveBot(monkeypatch)
+    live.text(ADMIN, "/pause")
+    live.tap(ADMIN, "add:tee")
+    assert bot.CARTS.get(ADMIN)
+    live.text(ADMIN, "/status")
+    assert "PAUSED" in live.to(ADMIN)[-1]
+    live.stop()
+
+
+def test_live_bot_schedules_payments_and_briefing_and_has_admin_commands(monkeypatch, shop_file):
+    fresh_world()
+    clean_carts()
+    live = LiveBot(monkeypatch)
+    assert {j.name for j in live.app.job_queue.jobs()} == {"payments", "digest"}
+    commands = {c for h in live.app.handlers[0] if hasattr(h, "commands") for c in h.commands}
+    assert {"shipped", "today", "status", "pause", "resume", "confirm", "reply"} <= commands
+    assert live.app.error_handlers
+    live.stop()

@@ -12,6 +12,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict
 from telegram.helpers import escape_markdown
 from telegram.ext import (
+    ApplicationHandlerStop,
     Application,
     CallbackQueryHandler,
     CommandHandler,
@@ -26,6 +27,7 @@ import bitcoin_payment
 import config
 import crypto_utils
 import sheets
+import shop_status
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
@@ -311,7 +313,12 @@ def _help_text(is_admin: bool) -> str:
             "/confirm <order_id> — mark an order paid and notify the buyer\n"
             "/pending — list all orders still awaiting payment\n"
             "/shipto <order_id> — decrypt and show shipping details for an order\n"
-            "/reply <user_id> <message> — answer a buyer who messaged the shop"
+            "/reply <user_id> <message> — answer a buyer who messaged the shop\n"
+            "/shipped <order_id> [tracking] — mark a paid order shipped and tell the buyer\n"
+            "/today — the daily briefing, now\n"
+            "/status — is the shop open, with a button to pause or resume\n"
+            "/pause [message for buyers] — stop taking new orders\n"
+            "/resume — start taking orders again"
         )
     return text
 
@@ -1237,30 +1244,155 @@ async def shipto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # admin: /confirm
 # ---------------------------------------------------------------------------
 
+async def _mark_shipped(context, order_id: str, tracking: str = "") -> str:
+    """Returns a one-line result for the admin."""
+    order = sheets.get_order(order_id)
+    if not order:
+        return f"No order found with id {order_id}."
+    if order.get("status") == "shipped":
+        return f"Order {order_id} was already marked shipped."
+    if order.get("status") != "paid":
+        return f"Order {order_id} is '{order.get('status')}', not paid, so it wasn't marked shipped."
+    sheets.update_order_status(order_id, "shipped")
+    text = f"📦 Order {order_id} is on its way!"
+    if tracking:
+        text += f"\nTracking: {tracking}"
+    try:
+        await context.bot.send_message(chat_id=int(order["telegram_user_id"]), text=text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not notify buyer for order %s: %s", order_id, exc)
+        return f"Order {order_id} marked shipped, but the buyer couldn't be messaged."
+    return f"Order {order_id} marked shipped, buyer notified ✅"
+
+
 async def shipped_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update):
         return
     if not context.args:
-        await update.message.reply_text("Usage: /shipped <order_id> [tracking]")
+        await update.message.reply_text("Usage: /shipped <order_id> [tracking number]")
         return
-    order_id = context.args[0]
-    order = sheets.get_order(order_id)
-    if not order or order.get("status") != "paid":
-        await update.message.reply_text("Only paid orders can be marked shipped.")
+    result = await _mark_shipped(context, context.args[0], " ".join(context.args[1:]))
+    await update.message.reply_text(result)
+
+
+async def ship_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _is_admin(update):
+        await query.answer()
         return
-    sheets.update_order_status(order_id, "shipped")
-    tracking = " ".join(context.args[1:])
-    text = f"📦 Order {order_id} marked shipped."
-    if tracking:
-        text += f"\nTracking: {tracking}"
+    order_id = query.data.split(":", 1)[1]
+    result = await _mark_shipped(context, order_id)
+    await query.answer(result, show_alert=False)
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(result)
+
+
+async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    await automation.send_digest(context)
+
+
+# ---------------------------------------------------------------------------
+# admin: open and close the shop from the chat
+# ---------------------------------------------------------------------------
+
+def _status_keyboard() -> InlineKeyboardMarkup:
+    if shop_status.is_open():
+        button = InlineKeyboardButton("⏸ Pause the shop", callback_data="shop:pause")
+    else:
+        button = InlineKeyboardButton("▶️ Resume the shop", callback_data="shop:resume")
+    return InlineKeyboardMarkup([[button]])
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    await update.message.reply_text(shop_status.describe(), reply_markup=_status_keyboard())
+
+
+async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    shop_status.set_open(False, " ".join(context.args or []))
+    await update.message.reply_text(shop_status.describe(), reply_markup=_status_keyboard())
+
+
+async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    shop_status.set_open(True)
+    await update.message.reply_text(shop_status.describe(), reply_markup=_status_keyboard())
+
+
+async def shop_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _is_admin(update):
+        await query.answer()
+        return
+    shop_status.set_open(query.data == "shop:resume")
+    await query.answer()
+    await query.edit_message_text(shop_status.describe(), reply_markup=_status_keyboard())
+
+
+def _closed_to(update: Update) -> bool:
+    # The owner can still walk through the shop while it is paused, to test it.
+    return not shop_status.is_open() and not _is_admin(update)
+
+
+async def closed_gate_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs ahead of every shopping button. Does nothing while the shop is open."""
+    if not _closed_to(update):
+        return
+    await update.callback_query.answer(shop_status.closed_text(), show_alert=True)
+    raise ApplicationHandlerStop
+
+
+async def closed_gate_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs ahead of /start, /cart and typed checkout answers."""
+    if not _closed_to(update):
+        return
+    text = shop_status.closed_text()
+    user_id = update.effective_user.id
+    if user_id in _AWAITING:
+        # They were part-way through checkout or choosing a weight. Drop the
+        # pending question (the cart is kept) so that what they type next
+        # reaches the shop as a message and isn't held as a name or address.
+        _drop_partial_shipping(user_id)
+        _set_awaiting(user_id, None)
+        text += "\n\nYour cart is saved: tap Checkout again once we're open."
     await update.message.reply_text(text)
+    raise ApplicationHandlerStop
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Unhandled error", exc_info=context.error)
+    # Tell the admin, at most once every 10 minutes, so a broken Sheet or a dead
+    # API doesn't go unnoticed and doesn't flood the chat either.
+    now = datetime.now(timezone.utc)
+    last = context.bot_data.get("last_error_alert")
+    if last and (now - last).total_seconds() < 600:
+        return
+    context.bot_data["last_error_alert"] = now
     try:
         await context.bot.send_message(
-            chat_id=order.get("telegram_user_id"),
-            text=text,
+            chat_id=config.ADMIN_CHAT_ID,
+            text=f"🛠 Bot hit an error: {type(context.error).__name__}: {str(context.error)[:300]}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def on_startup(app: Application):
+    try:
+        await app.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID,
+            text="✅ Shop bot is online. Payments are watched automatically.\n"
+            + shop_status.describe()
+            + "\n/status to pause or resume, /today for the briefing.",
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Could not notify buyer about shipment %s: %s", order_id, exc)
+        logger.warning("Could not send startup message to admin: %s", exc)
 
 
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1396,7 +1528,22 @@ async def back_to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def build_application(token: str) -> Application:
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(on_startup).build()
+
+    # Group -1 runs before everything else: while the shop is paused it turns
+    # buyers away from browsing and ordering. Looking up orders, cancelling,
+    # help and messaging the shop are not gated.
+    in_typed_answer = (
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & (IN_CHECKOUT | IN_WEIGHT_ENTRY)
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            closed_gate_button, pattern="^(cat:|prod:|add:|wadj:|wadd:|wmanual:|cart:|checkout:|menu:back$)"
+        ),
+        group=-1,
+    )
+    app.add_handler(CommandHandler(["start", "cart"], closed_gate_message), group=-1)
+    app.add_handler(MessageHandler(in_typed_answer, closed_gate_message), group=-1)
 
     checkout_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout:start$")],
@@ -1430,6 +1577,14 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler("shipto", shipto_command))
     app.add_handler(CommandHandler("confirm", confirm))
     app.add_handler(CommandHandler("reply", reply_command))
+    app.add_handler(CommandHandler("shipped", shipped_command))
+    app.add_handler(CommandHandler("today", today_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("pause", pause_command))
+    app.add_handler(CommandHandler("resume", resume_command))
+    app.add_handler(CallbackQueryHandler(shop_button, pattern="^shop:(pause|resume)$"))
+    app.add_handler(CallbackQueryHandler(ship_button, pattern="^ship:"))
+    app.add_handler(CallbackQueryHandler(checkout_confirm, pattern="^checkout:confirm$"))
     app.add_handler(CallbackQueryHandler(show_category, pattern="^cat:"))
     app.add_handler(CallbackQueryHandler(show_product, pattern="^prod:"))
     app.add_handler(CallbackQueryHandler(add_to_cart, pattern="^add:"))
@@ -1448,6 +1603,21 @@ def build_application(token: str) -> Application:
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, contact_message)
     )
+    app.add_error_handler(on_error)
+
+    # The part that runs without anyone: spot payments, expire stale orders,
+    # send the morning briefing.
+    if app.job_queue is not None:
+        app.job_queue.run_repeating(
+            automation.check_payments, interval=config.PAYMENT_POLL_SECONDS, first=10, name="payments"
+        )
+        app.job_queue.run_daily(
+            automation.send_digest,
+            time=dtime(hour=config.DIGEST_HOUR, tzinfo=ZoneInfo(config.TIMEZONE)),
+            name="digest",
+        )
+    else:
+        logger.error("Job queue unavailable: payments will NOT be detected automatically.")
     return app
 
 
