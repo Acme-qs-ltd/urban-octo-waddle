@@ -51,6 +51,28 @@ def test_products_are_cached(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+def test_refresh_products_invalidates_cache_before_uptime_reaches_cache_ttl(monkeypatch, tmp_path):
+    creds = tmp_path / "sa.json"
+    creds.write_text("{}")
+    monkeypatch.setattr(config, "GOOGLE_SERVICE_ACCOUNT_FILE", str(creds))
+    rows = [{"id": "1", "name": "Tea", "stock": 5, "price_gbp": 3}]
+    calls = []
+
+    class FakeWS:
+        def get_all_records(self):
+            calls.append(1)
+            return [dict(row) for row in rows]
+
+    monkeypatch.setattr(sheets, "_products_ws", lambda: FakeWS())
+    monkeypatch.setattr(sheets.time, "monotonic", lambda: 5.0)
+
+    assert sheets.get_product("1")["price_gbp"] == 3
+    rows[0]["price_gbp"] = 4
+    assert sheets.get_product("1")["price_gbp"] == 3
+    assert sheets.refresh_products()[0]["price_gbp"] == 4
+    assert len(calls) == 2
+
+
 def test_append_order_writes_raw_and_raises_on_failure(monkeypatch):
     captured = {}
 

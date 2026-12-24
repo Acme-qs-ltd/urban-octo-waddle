@@ -232,7 +232,7 @@ def get_product(product_id):
 def refresh_products():
     """Force the next Products read while preserving the last good copy on outage."""
     global _products_cache_at
-    _products_cache_at = 0.0
+    _products_cache_at = float("-inf")
     return _get_products_rows()
 
 
