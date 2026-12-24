@@ -20,3 +20,9 @@ venv/
 .DS_Store
 Thumbs.db
 .idea/
+
+# Runtime state written by the bot: carts hold encrypted shipping details
+bot_state.json
+bot_state.json.tmp
+carts.json
+carts.json.tmp
