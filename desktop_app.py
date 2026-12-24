@@ -205,16 +205,18 @@ def make_handler(controller: Controller, token: str):
 
         def do_GET(self):
             if not self._local():
-                return self._send(403, "{}")
-            if self.path == "/":
-                return self._send(200, PAGE.replace("__TOKEN__", html.escape(token)), "text/html")
-            if self.path == "/state":
-                return self._send(200, json.dumps(controller.snapshot()))
-            self._send(404, "{}")
+                self._send(403, "{}")
+            elif self.path == "/":
+                self._send(200, PAGE.replace("__TOKEN__", html.escape(token)), "text/html")
+            elif self.path == "/state":
+                self._send(200, json.dumps(controller.snapshot()))
+            else:
+                self._send(404, "{}")
 
         def do_POST(self):
             if not self._local() or not secrets.compare_digest(self.headers.get("X-Panel-Token") or "", token):
-                return self._send(403, "{}")
+                self._send(403, "{}")
+                return
             action = self.path.removeprefix("/do/")
             try:
                 length = min(int(self.headers.get("Content-Length") or 0), 4096)
@@ -229,7 +231,8 @@ def make_handler(controller: Controller, token: str):
                 "pause": lambda: controller.pause(str(body.get("note") or "")),
             }
             if action not in actions:
-                return self._send(404, "{}")
+                self._send(404, "{}")
+                return
             try:
                 message = actions[action]()
             except Exception as exc:  # noqa: BLE001
@@ -259,7 +262,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        print("Closing the control panel.")  # Ctrl+C is the normal way out; cleanup is below
     finally:
         if controller.running():
             controller.stop()

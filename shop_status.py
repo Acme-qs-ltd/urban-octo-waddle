@@ -7,10 +7,13 @@ orders only: payments for orders already placed are still detected.
 """
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
 
 import config
+
+logger = logging.getLogger(__name__)
 
 
 def _path() -> str:
@@ -28,8 +31,10 @@ def read() -> dict:
                 "since": str(data.get("since") or ""),
                 "note": str(data.get("note") or ""),
             }
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        # No file yet, or a damaged one: the shop stays open; only /pause closes it.
+        if not isinstance(exc, FileNotFoundError):
+            logger.warning("Could not read %s, treating the shop as open: %s", _path(), exc)
     return {"open": True, "since": "", "note": ""}
 
 
