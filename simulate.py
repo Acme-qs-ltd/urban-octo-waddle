@@ -35,11 +35,20 @@ import sheets  # noqa: E402
 ADMIN = 1
 ADDRESS = os.environ["BTC_RECEIVE_ADDRESS"]
 
+# Some test modules import config before simulate. Keep the offline globals
+# synchronized with the environment set above.
+config.TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+config.GOOGLE_SHEET_ID = os.environ["GOOGLE_SHEET_ID"]
+config.ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"]
+
 
 class World:
     """In-memory stand-ins for the Sheet, Telegram and the blockchain."""
 
     def __init__(self, verbose=False):
+        for state_path in (config.STATE_FILE, os.environ.get("STATE_FILE")):
+            if state_path and os.path.exists(state_path):
+                os.remove(state_path)
         self.verbose = verbose
         self.orders = []
         self.products = [
@@ -65,6 +74,9 @@ class World:
         sheets.update_order_status = self._update
         sheets._get_products_rows = lambda: self.products
         sheets.adjust_stock = self._adjust_stock
+        sheets.reserve_stock = self._reserve_stock
+        sheets.release_stock = self._release_stock
+        sheets.retake_stock = self._retake_stock
         sheets.get_product = lambda pid: next((p for p in self.products if p["id"] == pid), None)
         bitcoin_payment.get_btc_gbp_rate = lambda: 80_000.0
         bitcoin_payment.fetch_address_txs = lambda base, addr: list(self.txs)
@@ -88,6 +100,32 @@ class World:
             if product["id"] in levels:
                 product["stock"] = str(levels[product["id"]])
         return []
+
+    def _reserve_stock(self, deltas):
+        negative_deltas = {
+            product_id: -float(amount)
+            for product_id, amount in deltas.items()
+        }
+        shortfalls, levels = sheets.plan_stock_change(self.products, negative_deltas, strict=True)
+        if shortfalls:
+            return shortfalls
+        for product in self.products:
+            if product["id"] in levels:
+                product["stock"] = str(levels[product["id"]])
+        return []
+
+    def _release_stock(self, stock_items):
+        deltas = {
+            product_id: amount
+            for product_id, amount in sheets.parse_stock_items(stock_items).items()
+        }
+        _, levels = sheets.plan_stock_change(self.products, deltas, strict=False)
+        for product in self.products:
+            if product["id"] in levels:
+                product["stock"] = str(levels[product["id"]])
+
+    def _retake_stock(self, stock_items):
+        return self._reserve_stock(sheets.parse_stock_items(stock_items))
 
     def stock(self, product_id):
         return sheets.stock_of(sheets.get_product(product_id))

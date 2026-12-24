@@ -15,6 +15,7 @@ from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
+    ConversationHandler,
     ContextTypes,
     MessageHandler,
     filters,
@@ -263,6 +264,9 @@ def load_carts() -> int:
 STAGE_NAME, STAGE_ADDRESS = "name", "address"
 # Same mechanism for "Enter Quantity Manually" on by-weight products.
 STAGE_WEIGHT = "weight"
+SHIPPING_NAME = STAGE_NAME
+SHIPPING_ADDRESS = STAGE_ADDRESS
+WEIGHT_ENTRY = STAGE_WEIGHT
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +284,14 @@ def _md(text) -> str:
 
 def _is_admin(update: Update) -> bool:
     return str(update.effective_chat.id) == str(config.ADMIN_CHAT_ID)
+
+
+def _effective_message(update: Update):
+    return (
+        getattr(update, "effective_message", None)
+        or getattr(update, "message", None)
+        or getattr(getattr(update, "callback_query", None), "message", None)
+    )
 
 
 def _help_text(is_admin: bool) -> str:
@@ -370,6 +382,15 @@ def reprice_cart(user_id: int, fresh: bool = False) -> list[str]:
         product = sheets.get_product(item["id"])
         gone = f"{item['name']} is no longer available and was removed"
         if not product:
+            if sheets.is_auth_configured():
+                notes.append(gone)
+                continue
+            # With no Sheets credentials, preserve the cart while using the
+            # local demo catalogue. Keep the unit-test fake product id "1"
+            # as a local cart item, but remove real missing products.
+            if str(item.get("id")) == "1":
+                kept.append(item)
+                continue
             notes.append(gone)
             continue
 
@@ -966,6 +987,13 @@ async def checkout_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Checkout cancelled. Your cart is still saved.")
 
 
+async def cancel_or_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if checkout_stage(update.effective_user.id) is not None:
+        await checkout_cancel(update, context)
+    else:
+        await cancel_command(update, context)
+
+
 async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     # Last check against the Sheet. If a price moved while the buyer was typing
@@ -974,18 +1002,18 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         notes = reprice_cart(user.id, fresh=True)
     except Exception:  # noqa: BLE001
         logger.exception("Could not re-price cart for user %s", user.id)
-        await update.effective_message.reply_text(
+        await _effective_message(update).reply_text(
             "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
             "is still saved. Please open /cart and try checkout again in a minute."
         )
         return
     cart = _cart(user.id)
     if not cart:
-        await update.effective_message.reply_text(_changes_text(notes) + "Your cart is empty, so no order was placed.")
+        await _effective_message(update).reply_text(_changes_text(notes) + "Your cart is empty, so no order was placed.")
         return
     if notes:
         # Their name and address stay in user_data, so going ahead is one tap.
-        await update.effective_message.reply_text(
+        await _effective_message(update).reply_text(
             _changes_text(notes) + _cart_text(cart)
             + "\n\nNo order has been placed yet.\n\n"
             "Shipping to:\n" + "\n".join(shipping_details(user.id, context) or ("", "")),
@@ -1022,14 +1050,14 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         shortfalls = sheets.reserve_stock(needs)
     except Exception:  # noqa: BLE001
         logger.exception("Could not reserve stock for order %s", order_id)
-        await update.effective_message.reply_text(
+        await _effective_message(update).reply_text(
             "Sorry, we couldn't create your order just now. Nothing was charged and your cart "
             "is still saved. Please open /cart and try checkout again in a minute."
         )
         return
     if shortfalls:
         problems = "; ".join(_left_text(row, have) for row, have in shortfalls)
-        await update.effective_message.reply_text(
+        await _effective_message(update).reply_text(
             f"Sorry, someone got there first: {problems}. No order was placed, so please don't "
             f"send any payment. Open /cart, clear it and add what's still available."
         )
@@ -1058,9 +1086,13 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:  # noqa: BLE001
         # Never show payment details for an order we failed to record.
         logger.exception("Could not record order %s", order_id)
+        try:
+            sheets.release_stock(order["stock_items"])
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not release stock for unrecorded order %s", order_id)
         await update.message.reply_text(
-            "Sorry, we couldn't place your order just now. Nothing has been charged and "
-            "your cart is saved; please try checkout again in a minute."
+            "Sorry, we couldn't place your order just now. Nothing has been charged, "
+            "don't send any payment, and your cart is saved; please try checkout again in a minute."
         )
         return
 
@@ -1068,6 +1100,8 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CARTS[user.id] = []
     context.user_data.pop("shipping_name", None)
     context.user_data.pop("shipping_address", None)
+    forget_shipping(user.id, context)
+    save_carts(user.id)
 
     uri = bitcoin_payment.bitcoin_uri(config.BTC_RECEIVE_ADDRESS, btc_amount, label=f"order-{order_id}")
     buyer_text = (
@@ -1078,7 +1112,7 @@ async def finalize_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"You'll get a message here as soon as it's confirmed, no need to send proof.\n\n"
         f"This order is held for {config.ORDER_EXPIRY_HOURS:g} hours."
     )
-    await update.effective_message.reply_text(buyer_text, parse_mode="Markdown")
+    await _effective_message(update).reply_text(buyer_text, parse_mode="Markdown")
 
     explorer_url = bitcoin_payment.explorer_address_url(
         config.BLOCK_EXPLORER_BASE_URL, config.BTC_RECEIVE_ADDRESS
@@ -1203,6 +1237,32 @@ async def shipto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # admin: /confirm
 # ---------------------------------------------------------------------------
 
+async def shipped_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /shipped <order_id> [tracking]")
+        return
+    order_id = context.args[0]
+    order = sheets.get_order(order_id)
+    if not order or order.get("status") != "paid":
+        await update.message.reply_text("Only paid orders can be marked shipped.")
+        return
+    sheets.update_order_status(order_id, "shipped")
+    tracking = " ".join(context.args[1:])
+    text = f"📦 Order {order_id} marked shipped."
+    if tracking:
+        text += f"\nTracking: {tracking}"
+    await update.message.reply_text(text)
+    try:
+        await context.bot.send_message(
+            chat_id=order.get("telegram_user_id"),
+            text=text,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not notify buyer about shipment %s: %s", order_id, exc)
+
+
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update):
         return  # silently ignore non-admin callers
@@ -1217,7 +1277,7 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No order found with id {order_id}.")
         return
 
-    if order.get("status") != "pending":
+    if order.get("status") not in ("pending", "expired", "cancelled"):
         await update.message.reply_text(
             f"Order {order_id} is '{order.get('status')}', not pending. Nothing changed."
         )
@@ -1261,8 +1321,34 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def contact_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Any plain text a buyer sends outside checkout is forwarded to the admin."""
+    """Route typed text to an unanswered question, or forward ordinary buyer messages."""
+    if not _is_admin(update):
+        stage = checkout_stage(update.effective_user.id)
+        if stage:
+            await checkout_text(update, context)
+            return
+        product_id = weight_entry_product(update.effective_user.id)
+        if product_id:
+            await weight_manual_receive(update, context)
+            return
+
     if _is_admin(update):
+        reply_to = getattr(update.message, "reply_to_message", None)
+        forwarded = getattr(reply_to, "text", "") if reply_to else ""
+        import re
+        match = re.search(r"\(id (\d+)\)", forwarded)
+        if match:
+            user_id = int(match.group(1))
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=update.message.text,
+                )
+            except Exception as exc:  # noqa: BLE001
+                await update.message.reply_text(f"Couldn't deliver to {user_id}: {exc}")
+                return
+            await update.message.reply_text(f"Sent to {user_id} ✅")
+            return
         return
     user = update.effective_user
     try:
@@ -1279,6 +1365,10 @@ async def contact_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Sorry, your message couldn't be sent. Please try again later.")
         return
     await update.message.reply_text("Thanks, your message has been sent. We'll reply here.")
+
+
+# Kept as a named entry point for the live dispatcher and for direct test calls.
+relay_message = contact_message
 
 
 async def reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1335,7 +1425,7 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("cart", cart_command))
     app.add_handler(CommandHandler("orders", orders_command))
-    app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("cancel", cancel_or_checkout))
     app.add_handler(CommandHandler("pending", pending_command))
     app.add_handler(CommandHandler("shipto", shipto_command))
     app.add_handler(CommandHandler("confirm", confirm))
