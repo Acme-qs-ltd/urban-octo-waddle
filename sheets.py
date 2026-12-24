@@ -42,7 +42,7 @@ PRODUCTS_CACHE_SECONDS = 60
 _client = None
 _sheet = None
 _products_cache: list[dict] | None = None
-_products_cache_at = 0.0
+_products_cache_at = float("-inf")  # never read: time.monotonic() can be under a minute after boot
 
 _FALLBACK_PRODUCTS = [
     {
@@ -232,7 +232,7 @@ def get_product(product_id):
 def refresh_products():
     """Force the next Products read while preserving the last good copy on outage."""
     global _products_cache_at
-    _products_cache_at = 0.0
+    _products_cache_at = float("-inf")
     return _get_products_rows()
 
 
