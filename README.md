@@ -68,6 +68,34 @@ removed from carts with a note to the buyer.
 - `/today` the briefing on demand
 - `/shipped <order_id> [tracking]` mark shipped, notify buyer
 - `/pending`, `/confirm <order_id>`, `/shipto <order_id>` manual overrides
+- `/status`, `/pause [message]`, `/resume` open and close the shop (next section)
+
+## Start and stop it from your phone or your desktop
+
+**Phone, tablet or any computer: Telegram.** The bot's chat is the remote
+control, so there is nothing extra to install. From the admin account:
+
+- `/pause Back on Monday.` stops new orders. Buyers who try to browse, add to
+  cart or check out are told the shop is closed, with your message.
+- `/resume` opens it again.
+- `/status` shows which it is, with a one-tap Pause or Resume button.
+
+While paused the bot stays online on purpose: payments for orders already
+placed are still detected, buyers can still see and cancel their orders and
+message you, and carts are kept. The setting survives a restart.
+
+**Desktop: the control panel.** On the computer the bot runs on:
+
+    python desktop_app.py
+
+A window opens in your browser with Start bot, Stop bot, Pause shop, Resume
+shop, the go-live check and the live log. Start and Stop turn the bot program
+itself on and off on that computer; Pause and Resume are the same switch as
+the Telegram commands, and each shows what the other did. The panel listens
+on that computer only (`127.0.0.1`) and is not reachable from the network.
+
+Fully stopping the program can only be undone from that computer: a stopped
+bot cannot hear a "start" message. For day-to-day closing, use Pause.
 
 ## Setup
 
@@ -157,8 +185,11 @@ Admin (only from `ADMIN_CHAT_ID`):
 | `/confirm <order_id>` | Marks a pending order paid and tells the buyer |
 | `/shipto <order_id>` | Decrypts and shows the shipping details |
 | `/reply <user_id> <message>` | Answers a buyer who messaged the shop |
+| `/shipped <order_id> [tracking]` | Marks a paid order shipped and tells the buyer |
+| `/today` | Sends the daily briefing now |
+| `/status`, `/pause [message]`, `/resume` | Shows, closes and reopens the shop for new orders |
 
-Payment checking is manual: the admin alert links to the block explorer; confirm once the exact amount has arrived.
+Payments are detected automatically; `/confirm` is the manual override for one the bot could not match.
 
 ## Changing the encryption key
 
@@ -197,6 +228,10 @@ Tests run offline; they never touch Telegram, Google or the network. CI runs the
 | `bitcoin_payment.py` | GBP to BTC conversion and per-order amount offset |
 | `crypto_utils.py` | Encrypts shipping details at rest |
 | `config.py` | Loads `.env` |
+| `automation.py` | Payment detection, order expiry, daily briefing |
+| `shop_status.py` | The open/paused switch |
+| `desktop_app.py` | Desktop control panel: start, stop, pause, resume |
+| `preflight.py` | Go-live check of every setting |
 | `rotate_encryption_key.py` | Re-encrypts stored shipping details under a new key |
 
 ## Known limits

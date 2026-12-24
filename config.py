@@ -45,6 +45,11 @@ STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 # Where baskets are kept so they survive a restart, and how long an untouched
 # basket is kept before it is dropped.
 CARTS_FILE = os.getenv("CARTS_FILE", "carts.json")
+# Whether the shop is taking new orders (set with /pause and /resume, or the desktop app).
+# Defaults to sitting next to the carts file.
+SHOP_STATUS_FILE = os.getenv("SHOP_STATUS_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(CARTS_FILE)), "shop_status.json"
+)
 # A question the bot asked (name, address, grams) lapses if left unanswered
 # this long. The cart is kept.
 CHECKOUT_TIMEOUT_MINUTES = float(os.getenv("CHECKOUT_TIMEOUT_MINUTES", "60"))

@@ -26,3 +26,5 @@ bot_state.json
 bot_state.json.tmp
 carts.json
 carts.json.tmp
+shop_status.json
+shop_status.json.tmp
